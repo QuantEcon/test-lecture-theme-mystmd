@@ -15,8 +15,9 @@ import { PAGE_VIEWPORTS, VIEWPORTS, SiteFault, countDrawn, countParts, describeC
 import { bodyText, fontFile, labelSites, mathsEngines, measureDrawn, metricRow, renderedFonts } from "./visual.mjs";
 
 const HYDRATION = /hydrat|did not match|server rendered HTML|Minified React error #(418|419|421|422|423|425)/i;
-// how long a page reading waits for its font files' bytes before it reads the fonts (each is a response the page had)
-const FONT_WAIT = 15_000;
+// how long a page reading waits for its font files' bytes before it reads the fonts (each is a response the page had);
+// HARNESS_FONT_WAIT (ms) shortens it, for the self-test's font held past the limit
+const FONT_WAIT = Number(process.env.HARNESS_FONT_WAIT) > 0 ? Number(process.env.HARNESS_FONT_WAIT) : 15_000;
 
 function watch(page) {
   const log = { console: [], pageErrors: [], failed: [] };
@@ -153,11 +154,31 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     // address alone, and one that cannot be read at all is left out, each a fonts problem; an embedded frame's are
     // listed apart, with their hash where there is one, and are never a problem, as the fingerprint leaves them out
     const fontFiles = new Set(), frameFonts = new Set(), fontBodies = [], frameBodies = [], fontFaults = [];
+    // each font request, settled when it finishes or fails, is what the waits below wait for: Chrome reports a font's
+    // answer only once its bytes are in, so a font whose bytes are still on their way has a request and no answer. A
+    // frame's font is listed by its address from its request, so one still on its way when the fonts are read is listed
+    // too; its answer's hash replaces it when the bytes come
+    const requested = new Map();
+    if (run.metrics) {
+      page.on("request", (q) => {
+        try {
+          if (q.resourceType() !== "font") return;
+          const main = q.frame() === page.mainFrame();
+          if (!main) frameFonts.add(fontFile(q.url(), site));
+          (main ? fontBodies : frameBodies).push(new Promise((resolve) => requested.set(q, resolve)));
+        } catch {}
+      });
+      const settled = (q) => { requested.get(q)?.(); requested.delete(q); };
+      page.on("requestfinished", settled);
+      page.on("requestfailed", settled);
+    }
     if (run.metrics) page.on("response", (r) => {
       let font = false, main = true;
       try {
-        font = r.request().resourceType() === "font" && !(r.status() >= 300 && r.status() < 400);
+        const redirect = r.status() >= 300 && r.status() < 400;
+        font = r.request().resourceType() === "font" && !redirect;
         main = r.frame() === page.mainFrame();
+        if (redirect && !main && r.request().resourceType() === "font") frameFonts.delete(fontFile(r.url(), site));
       } catch (e) { fontFaults.push(`a response could not be read, so a font it may be is left out: ${oneLine(e.message, 160)}`); }
       if (!font) return;
       (main ? fontBodies : frameBodies).push((async () => {
@@ -166,9 +187,21 @@ async function pageTask(browser, run, stem, viewport, scheme) {
           name = fontFile(r.url(), site);
           let body = null, why = "no body";
           try { body = await r.body(); } catch (e) { why = oneLine(e.message, 160); }
+          if (!main && body) frameFonts.delete(name);
           (main ? fontFiles : frameFonts).add(body ? `${name} sha256:${createHash("sha256").update(body).digest("hex").slice(0, 12)}` : name);
           if (!body && main) fontFaults.push(`the font ${name} is listed by its address, not its bytes: ${why}`);
         } catch (e) { if (main) fontFaults.push(`a font response could not be read, so it is left out${name ? ` (${name})` : ""}: ${oneLine(e.message, 160)}`); }
+      })());
+    });
+    // a main-frame font requested and never answered (a network failure, a redirect to nowhere): a fonts problem, as
+    // the fingerprint lacks it; one that was answered and then failed is the body's problem above
+    if (run.metrics) page.on("requestfailed", (q) => {
+      fontBodies.push((async () => {
+        try {
+          if (q.resourceType() !== "font" || q.frame() !== page.mainFrame()) return;
+          if (await q.response().catch(() => null)) return;
+          fontFaults.push(`the font ${fontFile(q.url(), site)} was requested and never answered: ${q.failure()?.errorText ?? "no answer"}`);
+        } catch {}
       })());
     });
     const nav = await load(page, site.url + theme.pagePath(stem));
@@ -240,6 +273,8 @@ async function pageTask(browser, run, stem, viewport, scheme) {
         return done;
       };
       if (!await within(fontBodies, FONT_WAIT)) font(`the font files' bytes were not all read in ${FONT_WAIT / 1000} s, so the fingerprint may lack some`);
+      // the answers whose bytes came in the meantime
+      await within(fontBodies, 1_000);
       // a frame's fonts, for the listing alone: waited for a little, never a problem
       await within(frameBodies, 2_000);
       for (const why of fontFaults) font(why);

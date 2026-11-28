@@ -253,6 +253,7 @@ async function main() {
       content: theme.content,
       body_text: theme.bodyText,
       glyphs: theme.glyphs ?? null,
+      text_skip: theme.textSkip ?? null,
       key: KEY_RULES,
       labels: { from: labelsFrom, pages: Object.keys(labels).length, labels: Object.values(labels).reduce((n, l) => n + (Array.isArray(l) ? l.length : 0), 0), no_source: labelsMissing, unreadable: labelsUnread.map((u) => u.page) },
       rows: metricRows.length,

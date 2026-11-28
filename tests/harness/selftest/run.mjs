@@ -268,6 +268,8 @@ body{margin:0;font:16px sans-serif;color:#000000;background:#ffffff} .s{display:
 <p><span id="inline">abc</span></p>
 <div style="background:#000080"><div style="background:rgba(255,255,255,0.5)"><div class="s" id="bg"><span style="color:#ffffff">abc</span></div></div></div>
 <div class="s n">one</div><div class="s n" style="display:none">two</div><div class="s n">three</div><div class="s n">four</div><div class="s n">five</div>
+<div class="s" id="tie2"><span style="color:#111111;line-height:20px">abc</span><span style="color:#111111;line-height:30px">def</span></div>
+<h2 class="s u-backref-s" style="font-size:16px;line-height:20px;color:#000000"><a class="toc-backref" href="#"><span class="section-number" style="line-height:30px">12.3. </span>A</a></h2>
 <div class="s" id="colour"><span style="color:#111111">abcd</span><span style="color:#222222">efg</span><span style="color:#222222">hij</span></div>
 <main id="u-root" style="width:600px"><p class="b" style="width:400px;font-size:17px;line-height:25px">first</p><p class="b" style="width:300px;font-size:13px">second</p></main>
 <div id="box-label"><p class="s u-own">in a labelled box</p></div>
@@ -316,11 +318,15 @@ async function unitChecks() {
   // pairs of labels that one stack alone gives one id, by each of its rules (mystmd: the html id's dropped
   // characters, quotes, `id-`; Sphinx: make_id's digraphs, stroked letters, accents folded to ASCII, a display's
   // `equation-`): no id of either keys, on this stack too
-  const U = labelSites(["Gr\u00f6\u00dfe", "Gr\u00fc\u00dfe", "it's", "its", "2d", "id-2d", "Ma\u00dfe", "masze", "\u0141a", "la", "caf\u00e9", "cafe", "x1", "equation-x1"], theme.labelIds);
+  const U = labelSites(["Gr\u00f6\u00dfe", "Gr\u00fc\u00dfe", "gr-e", "it's", "its", "2d", "id-2d", "Ma\u00dfe", "masze", "\u0141a", "la", "caf\u00e9", "cafe", "x1", "equation-x1"], theme.labelIds);
   eq("labels: labels one stack alone gives one id key on neither stack", [...U.keys()], []);
   // and a display label with a leading digit, whose id is make_id of `equation-` and the label, not `equation-` and
   // make_id of the label (which would be another label's)
   const V = labelSites(["1st-order", "equation-st-order"], theme.labelIds);
+  // a # inside a YAML value is the value's (a comment starts only after whitespace): `fig#1`, whose Sphinx id is
+  // `fig-1`, as `(fig-1)=`'s is, so neither keys
+  const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
+  eq("labels: a YAML value with a # in it is read whole, and the label it shares an id with keys on neither stack", [...W.keys()], []);
   eq("labels: a display label with a leading digit takes no other label's id", [...new Set(V.values())].sort(), ["1st-order", "equation-st-order"]);
   eq("labels: a MyST page's targets, :label: and :name:, a directive's YAML options, equation labels, \\label and footnotes, not its front matter",
     [...labelsIn("---\nkernelspec:\n  name: python3\n---\n(Sec_One)=\n# Head\n:label: Short_Path_Ex1\n:name: \"flow_fig\"\n$$\nx \\label{a:y0}\n$$ (eq:cagan_demand)\n[^footnote-1]: x\nnot a (label)= here\n"
@@ -385,6 +391,8 @@ async function unitChecks() {
     eq("measure: a style is its colour, size, family and weight", [pick(await one("#weight"), ["colour"]), pick(await one("#colour"), ["colour"])], [{ colour: "#222222" }, { colour: "#222222" }]);
     eq("measure: a clip-path's four insets: half left is shown, none left is hidden, as is a fixed box clipped to nothing", [pick(await one("#half"), ["colour"]), pick(await one("#gone"), ["colour"])], [{ colour: "#a60000" }, { colour: "#111111" }]);
     eq("measure: the dominant text read on the element that draws the most of it, not its section number", pick(await one("#most"), ["text"]), { text: "h2" });
+    eq("measure: two elements that draw as much of the dominant text: the first", pick(await one("#tie2"), ["line_height"]), { line_height: 20 });
+    if (theme.side === "sphinx") eq("theme: a heading's number inside its table-of-contents back-link is left out too", pick(await one(".u-backref-s", theme), ["text", "line_height"]), { text: "a", line_height: 20 });
     const titles = (await measureDrawn(page, theme.side === "sphinx" ? ".u-h1s" : ".u-h1m", theme)).surfaces.map((x) => x.source?.heading?.trim());
     eq("theme: a title's number the build wrote is not its text, and one its author wrote is", titles, ["Lists", "2. Lists", "1984 and other books"]);
     eq("theme: a heading reads as its own text, however short beside its number", pick(await one(theme.side === "sphinx" ? ".u-short-s" : ".u-short-m", theme), ["text", "line_height"]),
@@ -682,12 +690,16 @@ async function fontCheck(goodDir, base) {
   return problems;
 }
 
-// run.mjs on a site the self-test serves itself (run.mjs --url), so a font's answer can break after its headers: the
-// typography page uses such a font, and holds a frame that uses another. The page's font file's bytes cannot be read,
-// so it is listed by its address and is a fonts problem in each reading; the frame's is listed apart and is none, as
-// a frame's fonts never enter the fingerprint.
+// run.mjs on a site the self-test serves itself (run.mjs --url), so a font's answer can do what a static server's
+// never does. On typography: a font whose answer breaks after its headers (its bytes unreadable: listed by its address,
+// a fonts problem), one through a 302 that leads to a port that refuses it (requested and never answered: a fonts
+// problem), three through a 302, a 307 and a 308 to a real font (the answer they lead to hashed, no problem), and one
+// whose bytes are held back, used once the page has settled so its fonts.ready never waits for it (not read within
+// the wait, which HARNESS_FONT_WAIT shortens to 1.5 s here: a fonts problem); and a frame whose font's answer breaks
+// (no problem). On intro, only a frame whose font's bytes are held back: listed by its address, no problem, and not
+// waited for in the main frame's wait. A frame's fonts never enter the fingerprint.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
-function serveBreaking(dir, base) {
+function serveBreaking(dir, base, refused) {
   const server = createServer(async (req, res) => {
     let path;
     try { path = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { res.writeHead(400).end(); return; }
@@ -700,6 +712,16 @@ function serveBreaking(dir, base) {
       setTimeout(() => res.socket?.destroy(), 50);
       return;
     }
+    if (/^fonts\/held(-frame)?\.woff2$/.test(rel)) {
+      // the headers and 2 KB (past what Chrome reads before it reports an answer), and the rest held back until the
+      // reading's browser goes
+      res.writeHead(200, { "Content-Type": "font/woff2", "Content-Length": "65536", "Cache-Control": "no-store" });
+      res.write(Buffer.alloc(2048, 120));
+      return;
+    }
+    const hop = /^fonts\/r(30[278])\.woff2$/.exec(rel);
+    if (hop) { res.writeHead(Number(hop[1]), { Location: `${base}fonts/real.woff2`, "Cache-Control": "no-store" }).end(); return; }
+    if (rel === "fonts/refused.woff2") { res.writeHead(302, { Location: `http://127.0.0.1:${refused}/refused.woff2`, "Cache-Control": "no-store" }).end(); return; }
     let file = join(dir, rel);
     try {
       if ((await stat(file)).isDirectory()) file = join(file, "index.html");
@@ -726,27 +748,47 @@ async function brokenFontCheck(goodDir, base) {
   try {
     const dir = join(work, "site");
     const file = await siteCopy(goodDir, dir, DRAWN_PAGE);
+    const intro = join(dir, theme.pagePath("intro") === "" ? "index.html" : theme.pagePath("intro"));
     const main = theme.side === "sphinx" ? "</section></main>" : "</main></article>";
+    await mkdir(join(dir, "fonts"), { recursive: true });
+    await writeFile(join(dir, "fonts", "real.woff2"), "not a font: real");
+    // a port that refuses: one a server held a moment ago
+    const refused = await new Promise((resolve) => { const t = createServer(); t.listen(0, "127.0.0.1", () => { const { port } = t.address(); t.close(() => resolve(port)); }); });
+    const late = (font, where) => `<script>/* used once the harness's settling has begun (its stable-DOM poll), so the page's fonts.ready never waits for it */
+(function wait() { if (${where}.__harnessSig === undefined) return setTimeout(wait, 50); const s = document.createElement("style"); s.textContent = "@font-face{font-family:SelftestHeld;src:url(${base}fonts/${font}.woff2)}"; document.head.append(s); const p = document.createElement("p"); p.style.fontFamily = "SelftestHeld"; p.textContent = "text in a font whose bytes are held back"; document.body.append(p); })();</script>`;
     await writeFile(join(dir, "frame-broken.html"), `<!doctype html><html><head><meta charset="utf-8"><style>@font-face{font-family:SelftestFrameBroken;src:url(${base}fonts/broken-frame.woff2)}</style></head><body><p style="font-family:SelftestFrameBroken">a frame's text</p></body></html>`);
-    await writeFile(file, (await readFile(file, "utf8")).replace(main, `<style>@font-face{font-family:SelftestBroken;src:url(${base}fonts/broken.woff2)}</style><p style="font-family:SelftestBroken">text in a font whose answer breaks</p><iframe src="${base}frame-broken.html" style="width:200px;height:60px"></iframe>${main}`));
-    server = await serveBreaking(dir, base);
+    await writeFile(join(dir, "frame-held.html"), `<!doctype html><html><head><meta charset="utf-8"></head><body><p>a frame's text</p>${late("held-frame", "parent")}</body></html>`);
+    const faces = ["broken", "refused", "r302", "r307", "r308"].map((f) => `@font-face{font-family:Selftest-${f};src:url(${base}fonts/${f}.woff2)}`).join("");
+    const uses = ["broken", "refused", "r302", "r307", "r308"].map((f) => `<p style="font-family:Selftest-${f}">text in the font ${f}</p>`).join("");
+    await writeFile(file, (await readFile(file, "utf8")).replace(main, `<style>${faces}</style>${uses}<iframe src="${base}frame-broken.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${late("held", "window")}\n</body>`));
+    await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe>${main}`));
+    server = await serveBreaking(dir, base, refused);
     const out = join(work, "out");
     const r = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
-      "--only", "header-title", "--pages", DRAWN_PAGE, "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true" }));
+      "--only", "header-title", "--pages", `${DRAWN_PAGE},intro`, "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", HARNESS_FONT_WAIT: "1500" }));
     if (r.status !== 0) problems.push(`expected exit 0, got ${r.status} (${lastLine(r)})`);
     if (!r.stdout.includes("::warning title=Style metrics problems::")) problems.push("expected the \"Style metrics problems\" warning on stdout, and found none");
     const prov = await provenanceOf(out);
-    const fonts = (prov?.metrics?.faults ?? []).filter((f) => f.kind === "fonts" && f.page === DRAWN_PAGE);
+    if (prov?.metrics?.text_skip !== (theme.textSkip ?? null)) problems.push(`expected provenance to name the theme's textSkip, got ${JSON.stringify(prov?.metrics?.text_skip)}`);
+    const fonts = (prov?.metrics?.faults ?? []).filter((f) => f.kind === "fonts");
+    const on = (page, re) => fonts.filter((x) => x.page === page && re.test(x.why)).length;
+    const want = {
+      broken: on(DRAWN_PAGE, /the font fonts\/broken\.woff2 is listed by its address, not its bytes/),
+      refused: on(DRAWN_PAGE, new RegExp(`the font http://127\\.0\\.0\\.1:${refused}/refused\\.woff2 was requested and never answered`)),
+      held: on(DRAWN_PAGE, /not all read in 1\.5 s/),
+    };
+    if (want.broken !== 6 || want.refused !== 6 || want.held !== 6 || fonts.length !== 18)
+      problems.push(`expected on ${DRAWN_PAGE}, in each reading, the font whose answer breaks, the one never answered and the one held past the wait as fonts problems, and nothing else (no hop, no frame's font, nothing on intro), got ${JSON.stringify({ want, others: fonts.filter((x) => !/broken\.woff2|refused\.woff2|not all read/.test(x.why) || x.page !== DRAWN_PAGE).map((x) => `${x.page}: ${x.why}`).slice(0, 4) }).slice(0, 400)}`);
     const f = prov?.environment?.fonts;
-    if (fonts.length !== 6 || !fonts.every((x) => /the font fonts\/broken\.woff2 is listed by its address, not its bytes/.test(x.why)))
-      problems.push(`expected the page's font whose answer breaks as a fonts problem in each reading, and the frame's as none, got ${JSON.stringify(fonts.map((x) => x.why)).slice(0, 300)}`);
-    if (!f?.files?.includes("fonts/broken.woff2") || !f?.frame_files?.some((x) => x.endsWith("fonts/broken-frame.woff2")))
-      problems.push(`expected the font whose answer breaks listed by its address, and the frame's apart, got ${JSON.stringify({ files: f?.files, frame_files: f?.frame_files }).slice(0, 300)}`);
+    if (!f?.files?.includes("fonts/broken.woff2") || !f?.files?.some((x) => /^fonts\/real\.woff2 sha256:[0-9a-f]{12}$/.test(x)) || f?.files?.some((x) => /^fonts\/r30[278]/.test(x)))
+      problems.push(`expected the font whose answer breaks listed by its address, and the 302, 307 and 308 as the font they lead to, with its hash, got ${JSON.stringify(f?.files).slice(0, 300)}`);
+    if (!f?.frame_files?.some((x) => x.endsWith("fonts/broken-frame.woff2")) || !f?.frame_files?.some((x) => x.endsWith("fonts/held-frame.woff2")))
+      problems.push(`expected the frames' fonts listed apart, the held one by its address, got ${JSON.stringify(f?.frame_files).slice(0, 300)}`);
   } finally {
     await server?.close();
     await rm(work, { recursive: true, force: true });
   }
-  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test with a font whose answer breaks after its headers: a fonts problem in each reading, and none for a frame's${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is held past the wait are fonts problems; a 302, 307 or 308 and a frame's fonts are none${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
 }
