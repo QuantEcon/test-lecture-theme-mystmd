@@ -4,8 +4,8 @@
 //   node tests/harness/run.mjs --dir <built site> [--base-path <path>]   serve a built site and check it
 //   node tests/harness/run.mjs --url <site URL>                          check a live site
 //
-// It writes `rendered.csv`, `counts.csv`, `metrics.csv` and `provenance.json` into --out (default `_harness/` at the
-// repository root) and prints a summary. Exit 0: every check ran and every count was taken (failed checks are rows,
+// It writes `rendered.csv`, `counts.csv`, `metrics.csv`, `crops/` and `provenance.json` into --out (default `_harness/`
+// at the repository root) and prints a summary. Exit 0: every check ran and every count was taken (failed checks are rows,
 // and counts and metrics are data, never a failed run). Exit 1: a check could not run (an `error` row: it threw, a
 // page did not load, or a colour scheme did not take effect), or a drawn selector threw; the CSVs are still written.
 // A problem with the metrics (a surface's measures or key source threw, a measure is not a value its column takes, a
@@ -13,12 +13,16 @@
 // of the font fingerprint could not be read, metrics.csv could not be written, or the metrics do not tie to the
 // counts) never fails or stops the run: it is a warning on the
 // run in GitHub Actions, and is in provenance.json (`metrics.faults`, `metrics.not_tied`), which is always written,
-// and the summary, so it never holds back what the deploy publishes. Exit 2: nothing was checked (a bad argument, a
-// locator or drawn table that does not parse, a site that cannot be served).
+// and the summary, so it never holds back what the deploy publishes. A problem with the crops (a shot that failed, a
+// crop that could not be written or hashed, a family id refused as a path, crops/ that could not be cleared or made)
+// is the same: a warning, in provenance.json (`metrics.crops.faults`) and the summary, never a failed run, by the
+// owner's ruling for the metrics, applied to the crops. Exit 2: nothing was checked (a bad argument, a locator or drawn
+// table that does not parse, a site that cannot be served).
 //
 // Options: --out DIR, --jobs N (default 4), --table FILE (default locators.yml), --drawn FILE (default drawn.yml),
 // --no-drawn (no counts, and so no metrics: no counts.csv or metrics.csv), --no-metrics (the counts without the
-// metrics: no metrics.csv), --labels FILE (the pages' labels for the key, {page: [label, …]} in YAML, in place of
+// metrics: no metrics.csv, and so no crops), --no-crops (the counts and metrics without the crops: no crops/, and
+// metrics.csv's crop and sha256 empty), --labels FILE (the pages' labels for the key, {page: [label, …]} in YAML, in place of
 // those read from lectures/<page>.md), --only id,id (those features only), --pages stem,stem (the page-wide checks,
 // and so the counts and metrics, on those pages only; the behaviours still read the whole site's order), --no-pages
 // (no page-wide checks, and so no counts or metrics), --quiet.
@@ -33,7 +37,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { toCsv, toCountsCsv, toMetricsCsv, sanitiseMetricRows, CHECKS, RESULTS, SCHEMES } from "./lib/csv.mjs";
 import { runChecks } from "./lib/engine.mjs";
-import { KEY_KINDS, KEY_RULES, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
+import { CROP_SHOT, CROP_STYLE, KEY_KINDS, KEY_RULES, VOLATILE, clearCrops, cropDigest, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
 import YAML from "yaml";
 import { readDrawn, readTable } from "./lib/table.mjs";
 import { normaliseBase, serve } from "./lib/server.mjs";
@@ -57,6 +61,7 @@ function parseArgs(argv) {
     else if (a === "--drawn") o.drawn = resolve(val());
     else if (a === "--no-drawn") o.noDrawn = true;
     else if (a === "--no-metrics") o.noMetrics = true;
+    else if (a === "--no-crops") o.noCrops = true;
     else if (a === "--labels") o.labels = resolve(val());
     else if (a === "--only") o.only = new Set(val().split(",").filter(Boolean));
     else if (a === "--pages") o.pages = val().split(",").filter(Boolean);
@@ -170,10 +175,23 @@ async function main() {
     if (!home.ok) throw new Error(`${site.url + theme.pagePath(order[0])} answered ${home.status}`);
   } catch (e) { console.error(`run.mjs: the site does not answer: ${e.message}`); await server?.close(); return 2; }
 
+  // the crops (D19): an earlier run's cleared first (only the files named as crops are), as an earlier counts.csv is,
+  // so none sits beside rows that do not name it; then crops/ made. A step that fails is a crop problem, never a
+  // failed run: crops/ not made, no crops taken
+  const cropDir = join(o.out, "crops"), cropFaults = [];
+  const cropFault = (why) => cropFaults.push({ page: null, viewport: null, scheme: null, kind: "crop", family: null, n: null, why: oneLine(why, 300) });
+  const cropsTried = measuring && !o.noCrops;
+  let cropping = cropsTried;
+  try { await clearCrops(cropDir); } catch (e) { cropFault(`an earlier run's crops could not be cleared from crops/: ${e.message}`); }
+  if (cropping) {
+    try { await mkdir(cropDir, { recursive: true }); } catch (e) { cropping = false; cropFault(`crops/ could not be made, so no crops were taken: ${e.message}`); }
+  }
+
   const started = new Date();
   let done = 0;
-  const { rows, counts, uncounted, metrics, faults, fonts, browserVersion } = await runChecks({
+  const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, browserVersion } = await runChecks({
     theme, table, drawn: counting ? drawn : null, site, order, pages, jobs: o.jobs, only: o.only, pageChecks: o.pageChecks, metrics: measuring, labels,
+    crops: cropping ? { dir: cropDir } : null,
     onTask: (what, r) => { done++; if (!o.quiet) console.error(`[${done}] ${what}: ${r.map((x) => `${x.check} ${x.result}`).join(", ")}`); },
   });
   const buildInfo = await buildInfoCommit(site.url + theme.pagePath(theme.buildInfoPage));
@@ -213,6 +231,12 @@ async function main() {
     if (installed && !installed.lines.length) late("fonts", "fc-list listed no installed fonts, so the fingerprint has none of them");
     if (installed?.unread.length) late("fonts", `${installed.unread.length} installed font file(s) could not be read, so the fingerprint has their names, not their bytes: ${installed.unread.slice(0, 3).join("; ")}`);
     try { print = fingerprint(rendered, files, installed?.lines ?? []); } catch (e) { late("fonts", `the fonts could not be fingerprinted: ${e.message}`); }
+  }
+  // the crops: what each reading wrote, left out and could not do; gathered and digested under one guard
+  let crops = null;
+  if (cropsTried) {
+    try { crops = cropsOf(cropReadings ?? [], metricRows, cropFaults); }
+    catch (e) { cropFault(`the crops could not be gathered: ${e.message}`); crops = { files: [], faults: cropFaults, failed: true }; }
   }
   const provenance = {
     schema: 3,
@@ -264,7 +288,9 @@ async function main() {
       empty: safeEmpty(metricRows),
       fault_counts: null,
       faults: allFaults,
-      crops: null,
+      // the crops (decisions 3, 6 and 7): how each was taken, what was left out and why, the files, their bytes and
+      // digest, and each crop problem (kind `crop`); null with --no-crops
+      crops: crops ? cropsProvenance(crops) : null,
     } : null,
     // where the checks ran (decision 5): the runner's image, the operating system, the browser build, and the fonts
     // the measured text rendered with (null without metrics)
@@ -300,7 +326,7 @@ async function main() {
     checks: CHECKS,
     results: RESULTS,
     rows: rows.length,
-    outputs: ["rendered.csv", ...(counting ? ["counts.csv"] : []), ...(measuring ? ["metrics.csv"] : [])],
+    outputs: ["rendered.csv", ...(counting ? ["counts.csv"] : []), ...(measuring ? ["metrics.csv"] : []), ...(crops?.files.length ? ["crops/"] : [])],
   };
 
   await mkdir(o.out, { recursive: true });
@@ -336,11 +362,16 @@ async function main() {
   try {
     metricLines = measuring ? metricsSummary(metricRows, tie, allFaults, provenance, drawn) : [`No metrics taken (${!counting ? "no counts" : "--no-metrics"}): no metrics.csv.`];
   } catch (e) { metricLines = [`metrics.csv: ${metricRows.length} rows; ${allFaults.length} problem(s) with the metrics; the summary could not be made (${oneLine(e.message, 200)})`]; }
+  let cropLines, digestLines = [];
+  try {
+    cropLines = crops ? cropsSummary(crops, metricRows.length, o.jobs, (Date.now() - started.getTime()) / 1000) : [`No crops taken (${!measuring ? "no metrics" : "--no-crops"}): no crops/.`];
+    if (crops) digestLines = cropDigests(crops.files, pages);
+  } catch (e) { cropLines = [`crops/: ${crops?.files?.length ?? 0} files; ${cropFaults.length} crop problem(s); the summary could not be made (${oneLine(e.message, 200)})`]; }
   const summary = [`${rows.length} rows written to ${join(o.out, "rendered.csv")} (${site.url}).`, "", ...lines, "",
     ...(errors.length ? [`${errors.length} check(s) could not run:`, ...errors.map((r) => `- ${r.page} ${r.family} ${r.check} ${r.viewport} ${r.scheme}: ${r.detail}`)] : ["Every check ran."]),
     "", ...countLines,
     ...(threw.length ? [`${threw.length} count(s) could not be taken, the selector threw:`, ...threw.map((u) => `- ${u.page} ${u.family} ${u.viewport} ${u.scheme}: ${u.why}`)] : []),
-    "", ...metricLines].join("\n");
+    "", ...metricLines, "", ...cropLines, ...(digestLines.length ? ["", ...digestLines] : [])].join("\n");
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) await writeFile(process.env.GITHUB_STEP_SUMMARY, `### Rendered checks\n\n${summary}\n`, { flag: "a" });
   // the counts, as the run's annotation: what CI read, readable without the artefact
@@ -351,11 +382,90 @@ async function main() {
   // owner's answer on 2026-11-28), so a problem with the metrics never withholds /_harness/, counts.csv included
   const problems = measuring ? allFaults.length + (tie.ok ? 0 : tie.off.length) : 0;
   if (process.env.GITHUB_ACTIONS === "true" && problems) console.log(`::warning title=Style metrics problems::${escape([`${problems} problem(s) with the metrics:`, ...(tie.ok ? [] : [`${tie.off.length} reading(s) do not tie to counts.csv: ${tie.off.slice(0, 12).join("; ")}`]), ...allFaults.slice(0, 20).map(faultWords)].join("\n").slice(0, 4000))}`);
+  // the crops, likewise: what crops/ holds and its digest, so two runs compare from their annotations alone (CI's
+  // own determinism reading), and each page reading's and family's digest, to find which crops moved; and the crop
+  // problems as a warning of their own, which never fails the run (the owner's ruling for the metrics, applied here)
+  if (process.env.GITHUB_ACTIONS === "true") console.log(`::notice title=Element crops::${escape(cropLines.join("\n").slice(0, 4000))}`);
+  if (process.env.GITHUB_ACTIONS === "true" && digestLines.length) console.log(`::notice title=Crop digests::${escape(digestLines.join("\n").slice(0, 4000))}`);
+  if (process.env.GITHUB_ACTIONS === "true" && cropFaults.length) console.log(`::warning title=Crop problems::${escape([`${cropFaults.length} problem(s) with the crops:`, ...cropFaults.slice(0, 20).map(faultWords)].join("\n").slice(0, 4000))}`);
   return errors.length || threw.length ? 1 : 0;
 }
 
-/** A problem with the metrics, in words. */
+/** A problem with the metrics or the crops, in words. */
 const faultWords = (x) => `${x.kind}: ${x.page ? `${x.page} ${x.family ?? "(body text)"} ${x.viewport} ${x.scheme}${x.n ? ` n ${x.n}` : ""}` : "(the run)"}: ${x.why}`;
+
+/**
+ * The crops, gathered: every reading's files, exclusions and problems (`faults`, the run's own first), the rows that
+ * name a crop and those that name another family's, the bytes, the digest, and the readings' time (the sum: four
+ * readings at a time, so the run's share is about a quarter of it).
+ */
+function cropsOf(readings, rows, faults) {
+  const files = readings.flatMap((r) => r.files ?? []), excluded = readings.flatMap((r) => r.excluded ?? []);
+  faults.push(...readings.flatMap((r) => r.faults ?? []));
+  const named = rows.filter((m) => m.crop);
+  return {
+    files, excluded, faults, readings: readings.length,
+    rows: named.length, shared: named.filter((m) => !m.crop.startsWith(`${m.family}/`)).length,
+    bytes: files.reduce((n, f) => n + f.bytes, 0), digest: cropDigest(files),
+    seconds: Math.round(readings.reduce((n, r) => n + (r.ms ?? 0), 0) / 100) / 10,
+  };
+}
+
+/** How many excluded rows of each reason: build_info, and each volatile pattern. */
+function excludedBy(excluded) {
+  const out = {};
+  for (const x of excluded) out[x.why] = (out[x.why] ?? 0) + 1;
+  return out;
+}
+
+/** provenance.json's crops block. */
+function cropsProvenance(c) {
+  return {
+    dir: "crops/",
+    path: "<family>/<page>-<viewport>-<scheme>-<n>.png, the family and n of the first row in metrics.csv's order whose surface is the element; family ids refused unless [a-z0-9-]",
+    shot: { ...CROP_SHOT, style: CROP_STYLE, how: "Playwright's element screenshot of each shown surface, after the counts, the metrics and the fonts, in the same page load; every fixed or sticky element outside the content root marked before the shots, and hidden, its box kept, by the style while each is taken; nothing opened, so folded content is not cropped" },
+    one_file_per_element: "an element several families select is shot once, under the first family in the table's order, and every family's row names that file; distinct elements that only share a box each have their own",
+    files: c.files.length,
+    bytes: c.bytes,
+    rows: c.rows,
+    shared_rows: c.shared,
+    readings: c.readings,
+    seconds: c.seconds,
+    digest: c.digest,
+    digest_rule: "the SHA-256 of every crop's `<path> <sha256>`, one per line, sorted",
+    volatile_patterns: VOLATILE,
+    excluded: { rule: "no crop for any surface of the build_info page, nor for one whose visible text (innerText) holds one of volatile_patterns; their metrics rows stay, with crop and sha256 empty", by: excludedBy(c.excluded ?? []), rows: c.excluded ?? [] },
+    fault_count: c.faults.length,
+    faults: c.faults,
+  };
+}
+
+/** What crops/ holds, for the summary and the run's "Element crops" notice. */
+function cropsSummary(c, rowCount, jobs, runSeconds) {
+  const by = Object.entries(excludedBy(c.excluded ?? [])).map(([k, n]) => `${k} ${n}`).join(", ");
+  const left = rowCount - c.rows, ex = (c.excluded ?? []).length;
+  return [
+    `crops/: ${c.files.length} files, ${(c.bytes / 1e6).toFixed(1)} MB (${c.bytes} bytes), named by ${c.rows} of metrics.csv's ${rowCount} rows (${c.shared} of them another family's file, one file per element); not cropped: ${left} rows (${ex} left out: ${by || "none"}${left - ex ? `; ${left - ex} by a crop problem or a refused family id` : ""}).`,
+    `Cropped in ${c.seconds} s of the readings' time (${c.readings} readings, ${jobs} at a time); the run took ${Math.round(runSeconds)} s.`,
+    `Digest: ${c.digest} (the SHA-256 of every crop's path and SHA-256, one per line, sorted).`,
+    c.faults.length ? `Crop problems: ${c.faults.length}: ${c.faults.slice(0, 6).map(faultWords).join("; ")}${c.faults.length > 6 ? "; …" : ""}` : "Crop problems: none.",
+  ];
+}
+
+/**
+ * Each page reading's and each family's crop digest (8 hex digits of cropDigest over its files), for the run's "Crop
+ * digests" notice: where two runs' digests differ, these say which page readings and which families' files moved.
+ */
+function cropDigests(files, pages) {
+  const short = (fs) => (fs.length ? cropDigest(fs).slice(0, 8) : "-");
+  const code = (v, s) => `${v[0]}${s[0]}`;
+  const lines = pages.map((p) => `${p}: ${PAGE_VIEWPORTS.flatMap((v) => SCHEMES.map((s) => `${code(v, s)} ${short(files.filter((f) => f.page === p && f.viewport === v && f.scheme === s))}`)).join(" ")}`);
+  const families = [...new Set(files.map((f) => f.family))];
+  return [
+    `By page and reading (d/t/p: desktop, tablet, phone; l/d: light, dark; 8 hex digits of each one's digest, - for no crops): ${lines.join("; ")}.`,
+    `By family (the file's): ${families.map((f) => `${f} ${short(files.filter((x) => x.family === f))}`).join(", ")}.`,
+  ];
+}
 
 /** emptyOf, or nothing where it cannot be counted. */
 function safeEmpty(rows) {
@@ -369,9 +479,10 @@ function faultCounts(faults) {
   return out;
 }
 
-/** How many rows have each measure empty: no key (pairing by `n`), no visible text, an inline box, no body text. */
+/** How many rows have each measure empty: no key (pairing by `n`), no visible text, an inline box, no body text, no crop. */
 function emptyOf(metrics) {
   return {
+    crop: metrics.filter((m) => !m.crop).length,
     key: metrics.filter((m) => m.key === "").length,
     text: metrics.filter((m) => m.text === "").length,
     overflow: metrics.filter((m) => m.overflow === "").length,

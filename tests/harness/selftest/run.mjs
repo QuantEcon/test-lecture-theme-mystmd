@@ -7,8 +7,8 @@
 // for `/`, the base a mystmd pull request's build is made for: copied with every `{{base}}` replaced by the base, as
 // a build writes its base into its canonical links, and served at that base. So every check that reads the base
 // (page-meta above all) is read at both. Each build is checked with locators.yml, the format of ../locators.yml,
-// through the same engine and theme.mjs as the real run, on the pages intro, typography, code_cells, long_cells and
-// math, and its rows are compared with expected-<site>.csv, the same rows at both bases: every row must be there
+// through the same engine and theme.mjs as the real run, on the pages intro, typography, code_cells, long_cells, math
+// and build_info, and its rows are compared with expected-<site>.csv, the same rows at both bases: every row must be there
 // with the same result, and where an expected row has a detail, the actual detail must contain it (an empty detail
 // matches any). Between them the two sites give every check type a passing and a failing row, and every result: a
 // working toggle and a broken one, a copy button that copies and one that copies nothing, a clipboard the harness
@@ -52,16 +52,30 @@
 // throws), print the "Style metrics problems" warning, and record its faults in provenance.json. The self-test itself
 // fails on any metrics mismatch, as on any other.
 //
+// The crops (D19, decisions 3, 6 and 7) are taken in the same runs. The expected metrics' `crop` column names the file
+// each surface's row must name (their `sha256` is left empty, as a crop's bytes differ by platform), and every crop is
+// checked by structure, not bytes (cropProblems): the file is there, its size is the box's to within 1 px, its SHA-256
+// is the row's, and no pixel of a fixed header is in it; and every PNG is one a row names. Good long_cells holds their
+// cases: a header fixed at the top of the window, outside the content, across a cell taller than every viewport; a
+// cell timed by %%time (left out, with its output); a cell with no input whose output fills it (two elements on one
+// box, a crop each); and a dropdown solution that solution and solution-dropdown both select (one file, under
+// solution). Both sites' build_info pages are left out whole. The unit cases add the crops' own rules on a page of
+// their own, with a control shot that shows the header the style hides; and cropCheck runs run.mjs for the crops'
+// record (provenance, the notices, the digest), --no-crops, and a crop problem of each kind it can force, which must
+// warn and never fail the run.
+//
 // Exit 1 on any mismatch, so the job fails before the real run. In GitHub Actions each site's mismatches are also an
 // ::error:: annotation, so the run's annotations say what CI read.
 //
 // This file is the same in QuantEcon/test-lecture-theme-sphinx and QuantEcon/test-lecture-theme-mystmd.
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, extname, join } from "node:path";
+import { delimiter, dirname, extname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import { METRIC_COLUMNS, countKeyOf, keyOf, metricKeyOf, parseCountsCsv, parseCsv, parseMetricsCsv, sanitiseMetricRows, toCountsCsv, toCsv, toMetricsCsv } from "../lib/csv.mjs";
 import { runChecks } from "../lib/engine.mjs";
 import { chromium } from "@playwright/test";
@@ -71,11 +85,11 @@ import { loadTimeout, oneLine } from "../lib/util.mjs";
 import { readDrawn, readTable } from "../lib/table.mjs";
 import { fontWait, settleGrowing } from "../lib/engine.mjs";
 import { docutilsId, mystIdentifier } from "../lib/labels.mjs";
-import { bodyText, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, optionLabels, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
+import { CROP_SHOT, VOLATILE, bodyText, clearCrops, cropDigest, cropPath, cropReading, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, metricRow, optionLabels, pngSize, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
 import theme from "../theme.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const PAGES = ["intro", "typography", "code_cells", "long_cells", "math"];
+const PAGES = ["intro", "typography", "code_cells", "long_cells", "math", "build_info"];
 const BASES = [theme.basePath, "/"];
 const write = process.argv.includes("--print"); // print each site's rows as CSV, to write a new expected file by hand
 const CI = process.env.GITHUB_ACTIONS === "true";
@@ -126,7 +140,10 @@ function compareMetrics(want, metrics) {
     const g = got.get(metricKeyOf(w));
     got.delete(metricKeyOf(w));
     if (!g) { problems.push(`metrics: missing: ${metricKeyOf(w)}`); continue; }
-    const off = METRIC_COLUMNS.filter((c) => String(g[c] ?? "") !== w[c]).map((c) => `${c} expected ${text(w[c])}, got ${text(g[c])}`);
+    // a crop's bytes differ by platform: the expected files leave sha256 empty, and a row with a crop must have one
+    // (cropProblems checks it against the file)
+    const off = METRIC_COLUMNS.filter((c) => (c === "sha256" ? !!w.crop !== /^[0-9a-f]{64}$/.test(String(g.sha256 ?? "")) || (!w.crop && String(g.sha256 ?? "") !== "") : String(g[c] ?? "") !== w[c]))
+      .map((c) => (c === "sha256" ? `sha256 expected ${w.crop ? "a SHA-256" : "empty"}, got ${text(g[c])}` : `${c} expected ${text(w[c])}, got ${text(g[c])}`));
     if (off.length) problems.push(`metrics: ${metricKeyOf(w)}: ${off.join("; ")}`);
   }
   for (const k of got.keys()) problems.push(`metrics: unexpected row: ${k}`);
@@ -136,10 +153,12 @@ function compareMetrics(want, metrics) {
 
 async function check(name, dir, base, table) {
   const server = await serve(dir, base);
+  const cropDir = await mkdtemp(join(tmpdir(), "harness-selftest-crops-"));
   try {
     const site = { mode: "dir", base: server.base, url: server.url, origin: new URL(server.url).origin, publishedBase: new URL(server.base, theme.publishedBase).href };
-    const { rows, counts, metrics, faults } = await runChecks({ theme, table, drawn, site, order: PAGES, jobs: 4, labels });
-    if (write) { process.stdout.write(`--- ${name} at ${base}\n${toCsv(rows)}--- ${name} at ${base}, counts\n${toCountsCsv(counts)}--- ${name} at ${base}, metrics\n${toMetricsCsv(metrics)}`); return []; }
+    const { rows, counts, metrics, faults, crops } = await runChecks({ theme, table, drawn, site, order: PAGES, jobs: 4, labels, crops: { dir: cropDir } });
+    // the expected files hold no SHA-256: --print writes the column empty
+    if (write) { process.stdout.write(`--- ${name} at ${base}\n${toCsv(rows)}--- ${name} at ${base}, counts\n${toCountsCsv(counts)}--- ${name} at ${base}, metrics\n${toMetricsCsv(metrics).replace(/,[0-9a-f]{64}$/gm, ",")}`); return []; }
     const want = parseCsv(await readFile(join(HERE, `expected-${name}.csv`), "utf8"));
     const got = new Map(rows.map((r) => [keyOf(r), r]));
     const problems = [];
@@ -156,12 +175,89 @@ async function check(name, dir, base, table) {
     const wantMetrics = parseMetricsCsv(await readFile(join(HERE, `expected-${name}-metrics.csv`), "utf8"));
     problems.push(...compareMetrics(wantMetrics, metrics));
     for (const f of faults) problems.push(`metrics: ${f.page} ${f.family} ${f.viewport} ${f.scheme} ${f.n}: ${f.why}`);
-    console.log(`${problems.length ? "FAIL" : "ok  "} ${name} at ${base}: ${want.length} expected rows, ${rows.length} written; ${wantCounts.length} expected counts, ${counts.length} taken; ${wantMetrics.length} expected metrics, ${metrics.length} taken${problems.length ? `; ${problems.length} mismatch(es)` : ""}`);
+    // the crops: by structure, every one the rows name, and the exclusions the expected crop column gives
+    problems.push(...await cropProblems(metrics, cropDir));
+    const files = crops.flatMap((c) => c.files), excluded = crops.flatMap((c) => c.excluded);
+    for (const f of crops.flatMap((c) => c.faults)) problems.push(`crops: ${f.page} ${f.family} ${f.viewport} ${f.scheme} ${f.n}: ${f.why}`);
+    const wantExcluded = wantMetrics.filter((m) => !m.crop).length;
+    if (excluded.length !== wantExcluded) problems.push(`crops: expected ${wantExcluded} rows left out (build_info's, and those whose visible text is build-varying), got ${excluded.length}`);
+    console.log(`${problems.length ? "FAIL" : "ok  "} ${name} at ${base}: ${want.length} expected rows, ${rows.length} written; ${wantCounts.length} expected counts, ${counts.length} taken; ${wantMetrics.length} expected metrics, ${metrics.length} taken; ${files.length} crops, ${excluded.length} rows left out${problems.length ? `; ${problems.length} mismatch(es)` : ""}`);
     for (const p of problems) console.log(`       ${p}`);
     return problems;
   } finally {
     await server.close();
+    await rm(cropDir, { recursive: true, force: true });
   }
+}
+
+/**
+ * A PNG's pixels, for the crops' structural checks: { width, height, channels, data }, 8-bit RGB or RGBA (what
+ * Chromium writes), not interlaced; anything else throws.
+ */
+function decodePng(buf) {
+  const size = pngSize(buf);
+  if (!size) throw new Error("not a PNG");
+  const [depth, type, interlace] = [buf[24], buf[25], buf[28]];
+  if (depth !== 8 || ![2, 6].includes(type) || interlace) throw new Error(`a PNG of bit depth ${depth}, colour type ${type}, interlace ${interlace}, which this reader does not take`);
+  const channels = type === 6 ? 4 : 3, stride = size.width * channels, idat = [];
+  for (let at = 8; at + 8 <= buf.length;) {
+    const len = buf.readUInt32BE(at), kind = buf.toString("latin1", at + 4, at + 8);
+    if (kind === "IDAT") idat.push(buf.subarray(at + 8, at + 8 + len));
+    if (kind === "IEND") break;
+    at += 12 + len;
+  }
+  const raw = inflateSync(Buffer.concat(idat)), data = Buffer.alloc(stride * size.height);
+  for (let y = 0; y < size.height; y++) {
+    const filter = raw[y * (stride + 1)], line = y * (stride + 1) + 1, row = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? data[row + x - channels] : 0, b = y ? data[row - stride + x] : 0, c = x >= channels && y ? data[row - stride + x - channels] : 0;
+      const p = a + b - c, [pa, pb, pc] = [Math.abs(p - a), Math.abs(p - b), Math.abs(p - c)];
+      const pred = [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter];
+      if (pred === undefined) throw new Error(`a PNG row with filter ${filter}`);
+      data[row + x] = (raw[line + x] + pred) & 255;
+    }
+  }
+  return { ...size, channels, data };
+}
+
+// The colour of the fixtures' fixed header (good long_cells, and the unit page's): a crop holding any pixel of it has
+// the header across it
+const HEADER = [255, 0, 255];
+/** How many of a decoded PNG's pixels are the fixed header's colour. */
+function headerPixels(png) {
+  let n = 0;
+  for (let i = 0; i < png.data.length; i += png.channels) if (Math.abs(png.data[i] - HEADER[0]) <= 4 && png.data[i + 1] <= 4 && Math.abs(png.data[i + 2] - HEADER[2]) <= 4) n++;
+  return n;
+}
+
+/**
+ * The crops by structure, not bytes (the self-test runs on macOS and Linux, whose fonts differ): every row that names
+ * a crop has a SHA-256 and the file is there under `dir`, its hash the row's, its size the row's box to within 1 px,
+ * and no pixel of the fixed header in it; every row with no crop has no hash; and every PNG under `dir` is one a row
+ * names. Mismatches, as strings.
+ */
+async function cropProblems(metrics, dir) {
+  const problems = [], seen = new Map();
+  for (const m of metrics) {
+    const where = `crops: ${metricKeyOf(m)}`;
+    if (!m.crop) { if (m.sha256) problems.push(`${where}: a SHA-256 and no crop`); continue; }
+    if (!/^[0-9a-f]{64}$/.test(m.sha256 ?? "")) { problems.push(`${where}: crop ${m.crop} with no SHA-256`); continue; }
+    if (!seen.has(m.crop)) {
+      const buf = await readFile(join(dir, m.crop)).catch(() => null);
+      let png = null, why = buf ? null : "not there";
+      try { if (buf) png = decodePng(buf); } catch (e) { why = e.message; }
+      seen.set(m.crop, { sha: buf && createHash("sha256").update(buf).digest("hex"), png, why });
+    }
+    const f = seen.get(m.crop);
+    if (f.why) { problems.push(`${where}: crops/${m.crop}: ${f.why}`); continue; }
+    if (f.sha !== m.sha256) problems.push(`${where}: crops/${m.crop}'s SHA-256 is ${f.sha.slice(0, 12)}…, the row's ${m.sha256.slice(0, 12)}…`);
+    if (Math.abs(f.png.width - Number(m.width)) > 1 || Math.abs(f.png.height - Number(m.height)) > 1) problems.push(`${where}: crops/${m.crop} is ${f.png.width}×${f.png.height} px, the box ${m.width}×${m.height}`);
+    const header = headerPixels(f.png);
+    if (header) problems.push(`${where}: crops/${m.crop} holds ${header} pixel(s) of the fixed header`);
+  }
+  const files = (await readdir(dir, { recursive: true }).catch(() => [])).filter((f) => f.endsWith(".png")).map((f) => f.split(sep).join("/"));
+  for (const f of files) if (!seen.has(f)) problems.push(`crops: crops/${f} is named by no row`);
+  return problems;
 }
 
 // run.mjs on a build of the good site, page-meta alone, no page-wide checks: the exit status, what it says on stderr,
@@ -186,7 +282,7 @@ async function baseCheck(dir, built) {
       for (const r of rows) if (r.result !== "pass") problems.push(`built for ${built}, at ${built}: run.mjs's page-meta ${r.scheme}: expected pass, got ${r.result} (${r.detail})`);
       // no page-wide checks, no counts and no metrics: neither file, and provenance says none were taken
       const prov = JSON.parse(await readFile(join(out, "provenance.json"), "utf8"));
-      for (const f of ["counts.csv", "metrics.csv"]) if (await access(join(out, f)).then(() => true, () => false)) problems.push(`built for ${built}, at ${built}: run.mjs --no-pages wrote a ${f}`);
+      for (const f of ["counts.csv", "metrics.csv", "crops"]) if (await access(join(out, f)).then(() => true, () => false)) problems.push(`built for ${built}, at ${built}: run.mjs --no-pages wrote ${f}`);
       if (prov.schema !== 3 || prov.drawn !== null || prov.metrics !== null || prov.environment?.fonts !== null || JSON.stringify(prov.outputs) !== '["rendered.csv"]') problems.push(`built for ${built}, at ${built}: run.mjs --no-pages: expected provenance schema 3, drawn, metrics and environment.fonts null, and outputs ["rendered.csv"], got schema ${prov.schema}, drawn ${JSON.stringify(prov.drawn)?.slice(0, 80)}, metrics ${JSON.stringify(prov.metrics)?.slice(0, 80)}, outputs ${JSON.stringify(prov.outputs)}`);
     }
     const wrong = run(other);
@@ -231,19 +327,21 @@ async function drawnCheck(dir, base) {
       if (errors.length) say(`expected no error rows, got ${errors.length} (${errors[0].page} ${errors[0].family} ${errors[0].check}: ${errors[0].detail})`);
       problems.push(...compareCounts(wantCounts, parseCountsCsv(counts)).map((p) => `${metrics ? "" : "--no-metrics: "}${p}`));
       const threw = (prov.drawn?.uncounted ?? []).filter((u) => u.family);
-      const outputs = JSON.stringify(["rendered.csv", "counts.csv", ...(metrics ? ["metrics.csv"] : [])]);
+      const outputs = JSON.stringify(["rendered.csv", "counts.csv", ...(metrics ? ["metrics.csv", "crops/"] : [])]);
       if (prov.schema !== 3 || JSON.stringify(prov.outputs) !== outputs) say(`expected provenance schema 3 with outputs ${outputs}, got schema ${prov.schema}, outputs ${JSON.stringify(prov.outputs)}`);
       if (prov.drawn?.rows !== wantCounts.length || prov.drawn?.families !== drawn.counted.length) say(`expected provenance drawn.rows ${wantCounts.length} and drawn.families ${drawn.counted.length}, got ${prov.drawn?.rows} and ${prov.drawn?.families}`);
       if (threw.length !== 6 || threw.some((u) => u.family !== thrower || !/^the selector threw: /.test(u.why))) say(`expected provenance drawn.uncounted to name ${thrower}'s selector at the six readings, got ${JSON.stringify(threw).slice(0, 300)}`);
       if (!/^\d+\.\d+\.\d+/.test(prov.environment?.browser?.build ?? "")) say(`expected provenance environment.browser.build, got ${JSON.stringify(prov.environment?.browser)}`);
       if (metrics) {
         problems.push(...compareMetrics(wantMetrics, parseMetricsCsv(measured)));
+        problems.push(...await cropProblems(parseMetricsCsv(measured), join(out, "crops")));
         const m = prov.metrics, f = prov.environment?.fonts;
         if (m?.rows !== wantMetrics.length || m?.tied_to_counts !== true || m?.content !== theme.content || m?.body_text !== theme.bodyText || m?.faults?.length !== 0 || m?.readings?.taken !== 6
           || !String(m?.labels?.from).endsWith("labels.yml") || m?.labels?.pages !== Object.keys(labels).length)
           say(`expected provenance metrics with rows ${wantMetrics.length}, tied to the counts, this theme's content and body text, no faults, 6 readings taken and the labels from selftest/labels.yml, got ${JSON.stringify(m)?.slice(0, 300)}`);
         if (!/^[0-9a-f]{64}$/.test(f?.fingerprint ?? "") || !f?.rendered?.length) say(`expected provenance environment.fonts with a fingerprint and the fonts the text rendered with, got ${JSON.stringify(f)?.slice(0, 200)}`);
-      } else if (prov.metrics !== null || prov.environment?.fonts !== null) say(`expected provenance metrics and environment.fonts null, got ${JSON.stringify(prov.metrics)?.slice(0, 120)}, ${JSON.stringify(prov.environment?.fonts)?.slice(0, 80)}`);
+      } else if (await access(join(out, "crops")).then(() => true, () => false)) say("expected no crops/ without metrics, and found one");
+      else if (prov.metrics !== null || prov.environment?.fonts !== null) say(`expected provenance metrics and environment.fonts null, got ${JSON.stringify(prov.metrics)?.slice(0, 120)}, ${JSON.stringify(prov.environment?.fonts)?.slice(0, 80)}`);
     } finally {
       await rm(out, { recursive: true, force: true });
     }
@@ -466,12 +564,73 @@ async function unitChecks() {
     await plain.close();
     const thrown = await one("#tie", THROWING_THEME);
     eq("measure: a source that throws keeps the measures, and says so", { keyFault: /deliberately/.test(thrown?.keyFault ?? ""), text: thrown?.text }, { keyFault: true, text: "span" });
+    await cropUnits(browser, eq);
   } finally {
     await browser.close();
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} the unit cases: the key's rules, the source labels, the tie check, the fingerprint and the measures${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
+}
+
+// The crops' own rules, on a page of their own: a fixed header outside the content, with a child that sets its own
+// visibility, lies across a surface taller than the window (a control shot without the style shows it), an element two
+// families select, with a sticky element inside it that the content keeps, an element whose visible
+// text is build-varying, a family whose id is no path's, and the build_info page; and the path, the PNG size, the
+// digest and the clearing of an earlier run's crops.
+const CROP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font:16px sans-serif;background:#ffffff}
+.c{display:block;width:300px;height:40px;background:#eeeeee}</style></head><body>
+<div style="position:fixed;top:0;left:0;right:0;height:48px;background:#ff00ff;z-index:10"><span style="visibility:visible;position:absolute;top:0;left:0;width:200px;height:48px;background:#ff00ff">a child that sets its own visibility</span></div>
+<main id="u-crop-root"><div class="c u-tall" style="height:1500px">tall</div><div class="c u-shared">shared<span style="position:sticky;top:0;display:inline-block;width:20px;height:20px;background:#00ff00"></span></div>
+<div class="c u-vol">CPU times: user 1 ms<br>Wall time: 2 ms</div><div class="c u-fold"><details><summary>fold</summary>Wall time: 3 ms</details></div>
+<div class="c u-bad">a family whose id is no path's</div>
+<div style="position:sticky;top:0;height:10px;background:#00ff00" class="c u-sticky"></div></main></body></html>`;
+async function cropUnits(browser, eq) {
+  const where = { page: "u", viewport: "desktop", scheme: "light" };
+  eq("crops: a crop's path", cropPath("code-cell", { page: "code_cells", viewport: "phone", scheme: "dark" }, 3), "code-cell/code_cells-phone-dark-3.png");
+  eq("crops: a PNG's size from its header, and none for what is not a PNG", [pngSize(Buffer.from("89504e470d0a1a0a0000000d49484452000003200000004b0806000000", "hex")), pngSize(Buffer.from("not a png at all, not at all"))], [{ width: 800, height: 75 }, null]);
+  const pair = [{ path: "b/p-desktop-light-1.png", sha256: "1".repeat(64) }, { path: "a/p-desktop-dark-2.png", sha256: "2".repeat(64) }];
+  eq("crops: the digest, in any order", [cropDigest(pair), cropDigest([...pair].reverse())], Array(2).fill("49981ec311849f3e78b9b7b0d7a5eeba322b94eed35b10b2c8a338bf7cc2b702"));
+  const work = await mkdtemp(join(tmpdir(), "harness-selftest-cropunit-"));
+  try {
+    // an earlier run's crops cleared: only files named as crops are, in directories named as families
+    const old = join(work, "old");
+    for (const f of ["code-cell/p-desktop-light-1.png", "code-cell/notes.txt", "Odd_Family/p-desktop-light-1.png", "cell-output/p-wide-light-1.png", "heading-h1/p-tablet-dark-2.png"]) {
+      await mkdir(join(old, dirname(f)), { recursive: true });
+      await writeFile(join(old, f), "x");
+    }
+    await clearCrops(old);
+    eq("crops: an earlier run's crops cleared, and nothing else", (await readdir(old, { recursive: true })).map((f) => f.split(sep).join("/")).sort(),
+      ["Odd_Family", "Odd_Family/p-desktop-light-1.png", "cell-output", "cell-output/p-wide-light-1.png", "code-cell", "code-cell/notes.txt"]);
+    await clearCrops(join(work, "none"));
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await page.setContent(CROP_PAGE);
+    const plan = [];
+    for (const [family, sel] of [["tall", ".u-tall"], ["first", ".u-shared"], ["vol", ".u-vol"], ["second", ".u-shared"], ["fold", ".u-fold"], ["Bad_Id", ".u-bad"]]) {
+      for (const sf of (await measureDrawn(page, sel, UNIT_THEME)).surfaces) plan.push({ row: metricRow(where, family, sf, null, new Map()), el: sf.el });
+    }
+    const dir = join(work, "crops");
+    const got = await cropReading(page, { plan, where, content: "#u-crop-root", dir });
+    eq("crops: one file per element (shared under the first family), a build-varying one left out, folded text not read, a refused family id",
+      { files: got.files.map((f) => f.path), rows: plan.map((p) => `${p.row.family} ${p.row.crop}`), excluded: got.excluded.map((x) => `${x.family} ${x.why}`), faults: got.faults.map((f) => `${f.family} ${/refused/.test(f.why)}`) },
+      { files: ["tall/u-desktop-light-1.png", "first/u-desktop-light-1.png", "fold/u-desktop-light-1.png"],
+        rows: ["tall tall/u-desktop-light-1.png", "first first/u-desktop-light-1.png", "vol ", "second first/u-desktop-light-1.png", "fold fold/u-desktop-light-1.png", "Bad_Id "],
+        excluded: ["vol volatile: Wall time:"], faults: ["Bad_Id true"] });
+    const tall = await readFile(join(dir, "tall/u-desktop-light-1.png"));
+    const control = await page.locator(".u-tall").screenshot(CROP_SHOT);
+    eq("crops: the tall surface's crop is its box, with no pixel of the fixed header, which a shot without the style shows",
+      { size: pngSize(tall), header: headerPixels(decodePng(tall)), control: headerPixels(decodePng(control)) > 0, sha: plan[0].row.sha256 === createHash("sha256").update(tall).digest("hex") },
+      { size: { width: 300, height: 1500 }, header: 0, control: true, sha: true });
+    const greens = (png) => { let n = 0; for (let i = 0; i < png.data.length; i += png.channels) if (png.data[i] <= 4 && png.data[i + 1] >= 251 && png.data[i + 2] <= 4) n++; return n; };
+    eq("crops: a sticky element inside the content stays in the crop of the surface it is in", greens(decodePng(await readFile(join(dir, "first/u-desktop-light-1.png")))) > 0, true);
+    eq("crops: the marks are gone after the shots", await page.evaluate(() => document.querySelectorAll("[data-harness-hide]").length), 0);
+    const info = await cropReading(page, { plan: plan.map((p) => ({ ...p, row: { ...p.row, crop: "", sha256: "" } })), where, content: "#u-crop-root", dir: join(work, "info"), buildInfo: true });
+    eq("crops: none on the build_info page, every row left out", { files: info.files.length, excluded: info.excluded.length, why: [...new Set(info.excluded.map((x) => x.why))] }, { files: 0, excluded: plan.length, why: ["build_info"] });
+    eq("crops: the build-varying text", VOLATILE, ["Wall time:", "CPU times:", "Run Time (s)"]);
+    await page.close();
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
 }
 
 /** A CSV that run.mjs wrote, read with `parse`: its rows, or null and a mismatch where it is missing or malformed. */
@@ -499,6 +658,80 @@ async function siteCopy(goodDir, dir, stem) {
 
 const runMjs = (args, env) => spawnSync(process.execPath, [join(HERE, "..", "run.mjs"), ...args], { encoding: "utf8", env });
 const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; delete env.GITHUB_STEP_SUMMARY; if (!extra.GITHUB_ACTIONS) delete env.GITHUB_ACTIONS; return env; };
+
+// run.mjs, as in GitHub Actions, on the good site's long_cells and build_info, for the crops' own record. First: crops/
+// written, every crop metrics.csv names there by structure, one file for the element two families select and one each
+// for the two elements on one box, the rows left out (build_info's, and the %%time cell's and its output's) listed in
+// provenance.json with the patterns, the digest recomputed from the rows, the "Element crops" and "Crop digests"
+// notices, and crops/ among the outputs. Then into the same --out with --no-crops: the first run's crops cleared,
+// metrics.csv's crop columns empty, provenance's crops null. Last, with a crop problem of each kind it can force: a
+// file where solution's directory goes (a crop that cannot be written), the cell whose output fills it taken out of
+// the page as the shots begin (two shots that fail), and solution-dropdown's id written as no path's (refused): exit 0,
+// the "Crop problems" warning, each problem in provenance.json, and the other crops written. By the owner's ruling for
+// the metrics ("Warn, don't fail"), applied to the crops.
+const CROP_PAGES = "long_cells,build_info";
+const REMOVED_CELL = theme.side === "sphinx" ? "div.cell.tag_remove-input" : "#selftest-cell-out";
+async function cropCheck(goodDir, base) {
+  const work = await mkdtemp(join(tmpdir(), "harness-selftest-crops-"));
+  const problems = [];
+  try {
+    const table = await quietTable(work);
+    const run = (dir, out, drawnFile, extra = []) => runMjs(["--dir", dir, "--base-path", base, "--table", join(HERE, "locators.yml"), "--drawn", drawnFile, "--labels", join(HERE, "labels.yml"),
+      "--only", "header-title", "--pages", CROP_PAGES, "--quiet", "--out", out, ...extra], quietEnv({ GITHUB_ACTIONS: "true" }));
+    const out = join(work, "out");
+    const r = run(goodDir, out, table);
+    if (r.status !== 0) problems.push(`expected exit 0, got ${r.status} (${lastLine(r)})`);
+    const prov = await provenanceOf(out), c = prov?.metrics?.crops;
+    const rows = await rowsOf(join(out, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv") ?? [];
+    problems.push(...await cropProblems(rows, join(out, "crops")));
+    const named = [...new Set(rows.filter((x) => x.crop).map((x) => `${x.crop} ${x.sha256}`))].sort();
+    const digest = createHash("sha256").update(named.join("\n"), "utf8").digest("hex");
+    const bytes = (await Promise.all(named.map((x) => stat(join(out, "crops", x.split(" ")[0])).then((s) => s.size, () => 0)))).reduce((a, b) => a + b, 0);
+    const on = (page) => rows.filter((x) => x.page === page);
+    const got = { files: c?.files, bytes: c?.bytes, digest: c?.digest, patterns: c?.volatile_patterns, by: Object.entries(c?.excluded?.by ?? {}).sort(), faults: c?.fault_count, outputs: prov?.outputs?.includes("crops/") };
+    const want = { files: named.length, bytes, digest, patterns: VOLATILE, by: [["build_info", on("build_info").length], ["volatile: Wall time:", 12]], faults: 0, outputs: true };
+    if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`expected provenance's crops ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
+    if (on("build_info").some((x) => x.crop) || !on("build_info").length) problems.push("expected build_info's rows with no crop");
+    const at = (family, n) => rows.filter((x) => x.page === "long_cells" && x.family === family && x.n === n);
+    const shared = at("solution-dropdown", "1"), own = at("solution", "1"), cell = at("code-cell", "3"), output = at("cell-output", "2");
+    if (shared.length !== 6 || shared.some((x, i) => x.crop !== own[i]?.crop || !x.crop.startsWith("solution/"))) problems.push(`expected solution-dropdown's rows to name solution's file, got ${JSON.stringify(shared.map((x) => x.crop))}`);
+    if (cell.length !== 6 || cell.some((x, i) => !x.crop || x.crop === output[i]?.crop || x.width !== output[i]?.width || x.height !== output[i]?.height)) problems.push(`expected the cell and the output that fills it, one box, to have a crop each, got ${JSON.stringify([cell[0], output[0]].map((x) => x && `${x.crop} ${x.width}x${x.height}`))}`);
+    if (at("code-cell", "2").some((x) => x.crop) || at("cell-output", "1").some((x) => x.crop)) problems.push("expected no crop for the %%time cell or its output");
+    if (!r.stdout.includes("::notice title=Element crops::") || !r.stdout.includes(digest) || !r.stdout.includes("::notice title=Crop digests::")) problems.push("expected the \"Element crops\" notice with the digest, and the \"Crop digests\" notice");
+    if (r.stdout.includes("title=Crop problems")) problems.push("expected no \"Crop problems\" warning");
+    // the same --out with --no-crops: the crops cleared, none named
+    const r2 = run(goodDir, out, table, ["--no-crops"]);
+    const left = (await readdir(join(out, "crops"), { recursive: true }).catch(() => [])).filter((f) => f.endsWith(".png"));
+    const rows2 = await rowsOf(join(out, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv with --no-crops") ?? [];
+    const prov2 = await provenanceOf(out);
+    if (r2.status !== 0 || left.length || rows2.some((x) => x.crop || x.sha256) || rows2.length !== rows.length || prov2?.metrics?.crops !== null || prov2?.outputs?.includes("crops/") || !r2.stdout.includes("No crops taken (--no-crops)"))
+      problems.push(`expected --no-crops to clear the first run's crops and name none, got ${JSON.stringify({ exit: r2.status, left: left.length, named: rows2.filter((x) => x.crop).length, crops: prov2?.metrics?.crops ?? null, outputs: prov2?.outputs })}`);
+    // a crop problem of each kind
+    const dir = join(work, "site"), page = await siteCopy(goodDir, dir, "long_cells");
+    await writeFile(page, (await readFile(page, "utf8")).replace("</body>", `<script>/* the self-test's forced shot failure: the cell taken out of the page as the shots begin */
+new MutationObserver(() => { if (document.querySelector("[data-harness-hide]")) document.querySelector(${JSON.stringify(REMOVED_CELL)})?.remove(); }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ["data-harness-hide"] });</script>\n</body>`));
+    const renamed = join(work, "renamed.yml"), t = YAML.parse(await readFile(table, "utf8"));
+    t.families.find((f) => f.id === "solution-dropdown").id = "Solution_Dropdown";
+    await writeFile(renamed, YAML.stringify(t));
+    const out3 = join(work, "out3");
+    await mkdir(join(out3, "crops"), { recursive: true });
+    await writeFile(join(out3, "crops", "solution"), "a file where solution's crops go");
+    const r3 = run(dir, out3, renamed);
+    const c3 = (await provenanceOf(out3))?.metrics?.crops, f3 = c3?.faults ?? [];
+    const kinds = { refused: f3.filter((f) => f.family === "Solution_Dropdown" && /refused/.test(f.why)).length, written: f3.filter((f) => f.family === "solution" && /could not be written/.test(f.why)).length,
+      shot: f3.filter((f) => ["code-cell", "cell-output"].includes(f.family) && /the shot failed/.test(f.why)).length };
+    const rows3 = await rowsOf(join(out3, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv with crop problems") ?? [];
+    if (r3.status !== 0 || !r3.stdout.includes("::warning title=Crop problems::24 problem(s)") || JSON.stringify(kinds) !== JSON.stringify({ refused: 6, written: 6, shot: 12 }) || c3?.fault_count !== 24
+      || rows3.filter((x) => x.page === "long_cells" && x.family === "code-cell" && x.n === "1" && x.crop).length !== 6)
+      problems.push(`expected exit 0, the "Crop problems" warning, and six problems of each kind (twelve shots), the tall cell still cropped, got ${JSON.stringify({ exit: r3.status, kinds, count: c3?.fault_count, warning: /::warning title=Crop problems::[^%]*/.exec(r3.stdout)?.[0] ?? null, others: f3.filter((f) => !/refused|could not be written|the shot failed/.test(f.why)).map((f) => f.why).slice(0, 3) })}`);
+    problems.push(...await cropProblems(rows3, join(out3, "crops")));
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's crops on the good site built for ${base}, at ${CROP_PAGES}: written, named and left out as provenance.json says, its digest recomputed; --no-crops clears them; a crop that cannot be written, a shot that fails and a refused family id are warnings, exit 0${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  for (const p of problems) console.log(`       ${p}`);
+  return problems;
+}
 
 // run.mjs, as in GitHub Actions, on a build of the good site whose typography page forces a problem of each kind a
 // page reading can have, and holds two values that once stopped the writer. The content root's own querySelectorAll,
@@ -954,7 +1187,7 @@ try {
       if (warned.length) annotate("error", [`self-test: run.mjs's warning for a problem with the metrics, on the good site built for ${base}`, ...warned]);
       // the source labels and the fingerprint read no base: once is enough
       if (base === BASES[0]) {
-        for (const [what, c] of [["run.mjs where what the metrics read beside the pages fails", envCheck], ["run.mjs without --labels", lecturesCheck], ["run.mjs's fingerprint", fontCheck], ["run.mjs's fonts whose bytes cannot be read", brokenFontCheck]]) {
+        for (const [what, c] of [["run.mjs's crops", cropCheck], ["run.mjs where what the metrics read beside the pages fails", envCheck], ["run.mjs without --labels", lecturesCheck], ["run.mjs's fingerprint", fontCheck], ["run.mjs's fonts whose bytes cannot be read", brokenFontCheck]]) {
           const found = await c(join(into, "good"), base);
           bad += found.length;
           if (found.length) annotate("error", [`self-test: ${what}, on the good site built for ${base}`, ...found]);

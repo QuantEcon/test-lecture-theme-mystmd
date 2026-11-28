@@ -6,12 +6,15 @@
 // Also here: the one colour routine, which behave.mjs's colours() uses too, and the fonts the measured text rendered
 // with, for provenance's font fingerprint (decision 5).
 //
+// And the crops (D19, decisions 3, 6 and 7): an element screenshot of every shown surface, one file per element, less
+// the build_info page and the build-varying surfaces, with their paths and hashes in metrics.csv.
+//
 // This file is the same in QuantEcon/test-lecture-theme-sphinx and QuantEcon/test-lecture-theme-mystmd. What differs
 // between the two sites is in theme.mjs: the content root, the body text, the elements whose glyphs are drawn as
 // generated content rather than text (`glyphs`), and where a surface's TeX, code, heading text or label sits
 // (`sourceOf`).
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import YAML from "yaml";
 import { LABEL_IDS } from "./labels.mjs";
@@ -167,23 +170,28 @@ export function harnessMeasure(e, kit, glyphs, skip = null) {
 }
 
 // One family on one page at one reading, in one evaluation: { drawn, shown, surfaces }, the counts as countDrawn
-// (util.mjs) takes them, and each shown surface's measures, `n` (its place among the drawn matches, from 1) and
-// `source` (theme.mjs's sourceOf). A surface whose measures throw keeps its row, with `fault`; one whose source
-// throws keeps its measures, with no key and `keyFault`.
+// (util.mjs) takes them, and each shown surface's measures, `n` (its place among the drawn matches, from 1),
+// `source` (theme.mjs's sourceOf) and `el`, the element's place in the reading's list of every surface element
+// (window.__harnessSurfaces), the same for every family that selects it, so the crops take each element once. A
+// surface whose measures throw keeps its row, with `fault`; one whose source throws keeps its measures, with no key
+// and `keyFault`.
 const SURFACES = (sourceOf) => inPage((els, { filter, content, glyphs, skip }) => {
   const kept = harnessFiltered(els, filter);
   const kit = harnessPaint();
   let root = null;
   try { root = document.querySelector(content); } catch {}
+  const reg = (window.__harnessSurfaces ??= { els: [], at: new Map() });
   const surfaces = [];
   let shown = 0;
   kept.forEach((e, i) => {
     if (!harnessShown(e)) return;
     shown++;
+    if (!reg.at.has(e)) { reg.at.set(e, reg.els.length); reg.els.push(e); }
+    const el = reg.at.get(e);
     let source = {}, keyFault = null;
     try { source = harnessSource(e, root) ?? {}; } catch (err) { keyFault = String(err?.message ?? err).slice(0, 200); }
-    try { surfaces.push({ n: i + 1, ...harnessMeasure(e, kit, glyphs, skip), source, keyFault }); }
-    catch (err) { surfaces.push({ n: i + 1, source, keyFault, fault: String(err?.message ?? err).slice(0, 200) }); }
+    try { surfaces.push({ n: i + 1, el, ...harnessMeasure(e, kit, glyphs, skip), source, keyFault }); }
+    catch (err) { surfaces.push({ n: i + 1, el, source, keyFault, fault: String(err?.message ?? err).slice(0, 200) }); }
   });
   return { drawn: kept.length, shown, surfaces };
 }, harnessFiltered, harnessShown, harnessPaint, harnessPx, harnessHidden, harnessChars, harnessContent, harnessMeasure, declaredAs("harnessSource", sourceOf));
@@ -341,7 +349,7 @@ export async function sourceLabels(dir, pages) {
 
 /** One row of metrics.csv, from a reading, a family, a surface, the page's body text and its source labels. */
 export function metricRow(where, family, s, body, labels) {
-  const { source, fault, keyFault, ...m } = s;
+  const { source, fault, keyFault, el, ...m } = s;
   return {
     page: where.page, family, viewport: where.viewport, scheme: where.scheme, n: s.n, key: keyOf(source, labels),
     width: m.width ?? "", height: m.height ?? "", column: body?.column ?? "", overflow: m.overflow ?? "",
@@ -462,4 +470,153 @@ export async function mathsEngines(page) {
 export function fingerprint(rendered, files, installed = []) {
   const lines = [...[...installed].sort().map((f) => `installed ${f}`), ...[...files].sort().map((f) => `file ${f}`), ...[...rendered].sort().map((f) => `font ${f}`)];
   return createHash("sha256").update(lines.join("\n"), "utf8").digest("hex");
+}
+
+// ---- the crops (D19, decisions 3, 6 and 7) ------------------------------------------------------------------------
+
+/**
+ * The text that marks a surface as build-varying (decision 6): a surface whose visible text (innerText, so not what a
+ * closed fold holds) has one of these is not cropped, and keeps its metrics row with `crop` empty. The `%%time` and
+ * `%time` outputs, and the execution table's run times.
+ */
+export const VOLATILE = ["Wall time:", "CPU times:", "Run Time (s)"];
+
+/** How each shot is taken: Playwright's element screenshot with these options, and CROP_STYLE while it is taken. */
+export const CROP_SHOT = { animations: "disabled", caret: "hide", scale: "css" };
+const CROP_HIDE = "data-harness-hide";
+/**
+ * While each shot is taken: every fixed or sticky element outside the content (marked CROP_HIDE before the shots),
+ * and everything inside it, hidden, its box kept, so a top bar or a sticky outline never lands across a crop.
+ */
+export const CROP_STYLE = `[${CROP_HIDE}], [${CROP_HIDE}] * { visibility: hidden !important; }`;
+// a shot's limit, and a reading's: a shot that hangs is a crop problem, and a reading never outruns its share of the job
+const SHOT_TIMEOUT = 15_000;
+const READING_BUDGET = 300_000;
+
+/** The family ids a crop's path may take: anything else is refused, with no crop. And the page stems. */
+export const CROP_FAMILY = /^[a-z0-9-]+$/;
+const CROP_PAGE = /^[A-Za-z0-9_-]+$/;
+const CROP_FILE = /^[A-Za-z0-9_-]+-(desktop|tablet|phone)-(light|dark)-[1-9]\d*\.png$/;
+
+/** A crop's path under crops/: `<family>/<page>-<viewport>-<scheme>-<n>.png`, `n` the owning row's. */
+export const cropPath = (family, where, n) => `${family}/${where.page}-${where.viewport}-${where.scheme}-${n}.png`;
+
+/** A PNG's size in pixels, from its IHDR chunk: { width, height }, or null for anything that is not a PNG. */
+export function pngSize(buf) {
+  if (!buf || buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47 || buf.toString("latin1", 12, 16) !== "IHDR") return null;
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+/**
+ * Remove the crops an earlier run left in `dir` (each family's directory, and in it only the files named as a crop
+ * is), and the directories that are then empty; anything else is left where it is. Throws where `dir` cannot be read.
+ */
+export async function clearCrops(dir) {
+  let families;
+  try { families = await readdir(dir, { withFileTypes: true }); } catch (e) { if (e?.code === "ENOENT") return; throw e; }
+  for (const f of families) {
+    if (!f.isDirectory() || !CROP_FAMILY.test(f.name)) continue;
+    const at = join(dir, f.name);
+    for (const c of await readdir(at)) if (CROP_FILE.test(c)) await rm(join(at, c), { force: true });
+    if (!(await readdir(at)).length) await rmdir(at).catch(() => {});
+  }
+  if (!(await readdir(dir)).length) await rmdir(dir).catch(() => {});
+}
+
+// Mark every fixed or sticky element outside the content root (nor holding it), for CROP_STYLE; or unmark them.
+const MARK_CHROME = ({ content, attr }) => {
+  let root = null;
+  try { root = document.querySelector(content); } catch {}
+  let n = 0;
+  for (const x of document.body?.querySelectorAll("*") ?? []) {
+    const pos = getComputedStyle(x).position;
+    if ((pos !== "fixed" && pos !== "sticky") || (root && (root.contains(x) || x.contains(root)))) continue;
+    x.setAttribute(attr, "");
+    n++;
+  }
+  return n;
+};
+const UNMARK_CHROME = (attr) => { for (const x of document.querySelectorAll(`[${attr}]`)) x.removeAttribute(attr); };
+// For each surface element (by its place in window.__harnessSurfaces), the first of `patterns` its visible text holds,
+// "" for none, or null where the element has left the page.
+const VOLATILE_OF = ({ els, patterns }) => els.map((i) => {
+  const e = window.__harnessSurfaces?.els?.[i];
+  if (!e?.isConnected) return null;
+  const t = e.innerText ?? "";
+  return patterns.find((p) => t.includes(p)) ?? "";
+});
+
+/**
+ * Crop one page reading's shown surfaces (D19), after its counts, metrics and fonts. `plan` is each metrics row with
+ * its surface's element (`el`, its place in window.__harnessSurfaces), in metrics.csv's order; each row that gets a
+ * crop has `crop` (its path under crops/) and `sha256` set. One file per element: an element several families select
+ * is shot once, under the first family in the table's order, and every family's row names that file; distinct
+ * elements that only share a box each get their own. No crop for any surface of the build_info page, nor for one whose
+ * visible text holds one of VOLATILE: each such row is `excluded`. A family whose id is not CROP_FAMILY's is refused:
+ * its rows get no crop, and it is a crop problem. A shot that fails, or a file that cannot be written, is a crop
+ * problem too (`faults`, kind `crop`): never a throw. Resolves to { files: [{ path, sha256, bytes, family, page,
+ * viewport, scheme }], excluded:
+ * [{ page, viewport, scheme, family, n, why }], faults, ms }.
+ */
+export async function cropReading(page, { plan, where, content, dir, buildInfo = false }) {
+  const started = Date.now();
+  const out = { files: [], excluded: [], faults: [], ms: 0 };
+  const fault = (family, n, why) => out.faults.push({ ...where, kind: "crop", family, n, why: String(why).replace(/\s+/g, " ").trim().slice(0, 300) });
+  const exclude = (row, why) => out.excluded.push({ ...where, family: row.family, n: row.n, why });
+  const done = () => { out.ms = Date.now() - started; return out; };
+  if (buildInfo) { for (const { row } of plan) exclude(row, "build_info"); return done(); }
+  if (!CROP_PAGE.test(where.page)) { fault(null, null, `the page "${where.page}" is not [A-Za-z0-9_-], so its surfaces take no crop path`); return done(); }
+  // the rows by element, in metrics.csv's order; a family refused once per reading
+  const byEl = new Map(), refused = new Set();
+  for (const p of plan) {
+    if (!CROP_FAMILY.test(p.row.family)) {
+      if (!refused.has(p.row.family)) fault(p.row.family, null, `the family id "${p.row.family}" is not [a-z0-9-], so it is refused: its surfaces take no crop`);
+      refused.add(p.row.family);
+      continue;
+    }
+    if (!Number.isInteger(p.el)) { fault(p.row.family, p.row.n, "the surface's element was not recorded, so it is not cropped"); continue; }
+    if (!byEl.has(p.el)) byEl.set(p.el, []);
+    byEl.get(p.el).push(p.row);
+  }
+  if (!byEl.size) return done();
+  const els = [...byEl.keys()];
+  let volatile;
+  try { volatile = await page.evaluate(VOLATILE_OF, { els, patterns: VOLATILE }); }
+  catch (e) { fault(null, null, `the surfaces' visible text could not be read, so none is cropped: ${e.message}`); return done(); }
+  let marked = false;
+  try { await page.evaluate(MARK_CHROME, { content, attr: CROP_HIDE }); marked = true; }
+  catch (e) { fault(null, null, `the fixed and sticky elements could not be marked, so none is cropped: ${e.message}`); return done(); }
+  const list = await page.evaluateHandle(() => window.__harnessSurfaces?.els ?? []).catch(() => null);
+  try {
+    for (const [i, el] of els.entries()) {
+      const rows = byEl.get(el), owner = rows[0];
+      if (volatile[i]) { for (const r of rows) exclude(r, `volatile: ${volatile[i]}`); continue; }
+      if (volatile[i] === null) { fault(owner.family, owner.n, "the surface's element has left the page, so it is not cropped"); continue; }
+      if (Date.now() - started > READING_BUDGET) { fault(owner.family, owner.n, `no time left in the reading's ${READING_BUDGET / 1000} s for its crops, so it is not cropped`); continue; }
+      let buf, handle = null;
+      try {
+        handle = list && (await list.evaluateHandle((a, k) => a[k], el)).asElement();
+        if (!handle) throw new Error("the element could not be reached");
+        buf = await handle.screenshot({ ...CROP_SHOT, style: CROP_STYLE, timeout: SHOT_TIMEOUT });
+      } catch (e) { fault(owner.family, owner.n, `the shot failed: ${String(e.message).split("\n")[0]}`); continue; }
+      finally { await handle?.dispose().catch(() => {}); }
+      const path = cropPath(owner.family, where, owner.n);
+      let sha;
+      try { sha = createHash("sha256").update(buf).digest("hex"); }
+      catch (e) { fault(owner.family, owner.n, `the crop could not be hashed: ${e.message}`); continue; }
+      try { await mkdir(join(dir, owner.family), { recursive: true }); await writeFile(join(dir, path), buf); }
+      catch (e) { fault(owner.family, owner.n, `crops/${path} could not be written: ${e.message}`); continue; }
+      for (const r of rows) Object.assign(r, { crop: path, sha256: sha });
+      out.files.push({ path, sha256: sha, bytes: buf.length, family: owner.family, page: where.page, viewport: where.viewport, scheme: where.scheme });
+    }
+  } finally {
+    await list?.dispose().catch(() => {});
+    if (marked) await page.evaluate(UNMARK_CHROME, CROP_HIDE).catch(() => {});
+  }
+  return done();
+}
+
+/** The crops' digest (design 6.3, CI's own determinism reading): the SHA-256 of every file's "path sha256", sorted. */
+export function cropDigest(files) {
+  return createHash("sha256").update([...files].map((f) => `${f.path} ${f.sha256}`).sort().join("\n"), "utf8").digest("hex");
 }

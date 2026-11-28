@@ -1,7 +1,7 @@
 // The run: every site feature on its page, at its viewport, in both colour schemes; then the page-wide checks on every
-// page at the three viewports, in both schemes, and in the same page loads the families' drawn counts (D18) and the
-// style metrics of every surface they count as shown (D19). Each check gets a fresh browser context, so nothing one
-// check writes
+// page at the three viewports, in both schemes, and in the same page loads the families' drawn counts (D18), the
+// style metrics of every surface they count as shown and its element crop (D19). Each check gets a fresh browser
+// context, so nothing one check writes
 // (`localStorage`, a cookie, the scroll position) reaches another, and on the live sites, which share the origin
 // quantecon.github.io, nothing one site writes reaches the other's checks.
 //
@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { chromium } from "@playwright/test";
 import { SCHEMES } from "./csv.mjs";
 import { PAGE_VIEWPORTS, VIEWPORTS, SiteFault, countDrawn, countParts, describeCounts, fetchUrl, load, oneLine, partsOf, withTimeout } from "./util.mjs";
-import { bodyText, fontFile, labelSites, mathsEngines, measureDrawn, metricRow, renderedFonts } from "./visual.mjs";
+import { bodyText, cropReading, fontFile, labelSites, mathsEngines, measureDrawn, metricRow, renderedFonts } from "./visual.mjs";
 
 const HYDRATION = /hydrat|did not match|server rendered HTML|Minified React error #(418|419|421|422|423|425)/i;
 // how long a page reading waits for its main frame's font requests before it reads the fonts: 15 s, or what
@@ -168,7 +168,9 @@ async function featureTask(browser, run, f, scheme) {
 // no body measures). A measuring evaluation that throws for any other reason than its selector leaves the count to
 // countDrawn, as without metrics, and is a `measures` problem; the count is never lost to the metrics. `fonts` is
 // what the measured text rendered with, the font files the page's main frame loaded (each with the SHA-256 of its
-// bytes) and those its frames loaded, and the maths engines, for provenance's environment.
+// bytes) and those its frames loaded, and the maths engines, for provenance's environment. With `run.crops`, last, each
+// shown surface's crop (visual.mjs's cropReading, which fills its rows' `crop` and `sha256`): `crops` is the reading's
+// { files, excluded, faults, ms }, its problems a kind of their own (`crop`), never a throw and never a failed run.
 async function pageTask(browser, run, stem, viewport, scheme) {
   const { theme, site, drawn } = run;
   const base = { page: stem, family: "page", viewport, scheme };
@@ -273,7 +275,7 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     }
     // the drawn counts: after settling, the scheme check and the error markers, in this load; one evaluation per
     // family, which with the metrics also measures every surface it counts as shown, so the two always agree
-    const counts = [], uncounted = [], metrics = [], faults = [];
+    const counts = [], uncounted = [], metrics = [], faults = [], plan = [];
     let body = null;
     if (run.metrics && drawn) {
       try { body = await bodyText(page, theme); } catch (e) { faults.push({ ...where, kind: "body text", family: null, n: null, why: `the body text could not be read: ${oneLine(e.message, 200)}` }); }
@@ -288,7 +290,7 @@ async function pageTask(browser, run, stem, viewport, scheme) {
         if (measureError) faults.push({ ...where, kind: "measures", family: f.id, n: null, why: `the measuring evaluation threw, so the family's surfaces have no rows: ${oneLine(measureError.message, 200)}` });
         counts.push({ ...where, family: f.id, drawn: c.drawn, shown: c.shown });
         for (const s of c.surfaces ?? []) {
-          try { metrics.push(metricRow(where, f.id, s, body, labels)); }
+          try { const row = metricRow(where, f.id, s, body, labels); metrics.push(row); plan.push({ row, el: s.el }); }
           catch (e) { faults.push({ ...where, kind: "measures", family: f.id, n: s.n, why: `the row could not be made: ${oneLine(e.message, 200)}` }); continue; }
           if (s.fault) faults.push({ ...where, kind: "measures", family: f.id, n: s.n, why: `the measures threw: ${oneLine(s.fault, 200)}` });
           if (s.keyFault) faults.push({ ...where, kind: "key", family: f.id, n: s.n, why: `the key's source threw: ${oneLine(s.keyFault, 200)}` });
@@ -318,7 +320,13 @@ async function pageTask(browser, run, stem, viewport, scheme) {
       try { fonts.engines = await mathsEngines(page); } catch (e) { fonts.error ??= oneLine(e.message, 200); }
       if (fonts.error) font(`the fonts the text rendered with, or the maths engines, could not be read: ${fonts.error}`);
     }
-    return { rows, counts, uncounted, metrics, faults, fonts };
+    // the crops: after the counts, the metrics and the fonts, in this load (D19, decisions 3, 6 and 7)
+    let crops = null;
+    if (run.crops) {
+      try { crops = await cropReading(page, { plan, where, content: theme.content, dir: run.crops.dir, buildInfo: stem === theme.buildInfoPage }); }
+      catch (e) { crops = { files: [], excluded: [], faults: [{ ...where, kind: "crop", family: null, n: null, why: `the reading's crops could not be taken: ${oneLine(e.message, 200)}` }], ms: 0 }; }
+    }
+    return { rows, counts, uncounted, metrics, faults, fonts, crops };
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -344,17 +352,20 @@ async function pool(tasks, jobs) {
  * (table.mjs's readDrawn), or null for no counts; the counts are taken in the page-wide checks' loads, so none are
  * taken without them. `metrics` (default true) measures every surface the counts find shown; none without counts.
  * `labels` is each page's source labels ({ page: [label, …] }, visual.mjs's sourceLabels), the only ids a key takes.
- * Resolves to { rows, counts, uncounted, metrics, faults, fonts, browserVersion }, the rows in the order: features in
+ * `crops` ({ dir }, or null for none) crops every shown surface into `dir`, after the metrics, which it needs.
+ * Resolves to { rows, counts, uncounted, metrics, faults, fonts, crops, browserVersion }, the rows in the order: features in
  * the table's order (light, then dark; present, then behaviour), then pages in the site's order (desktop, tablet,
  * phone; light, then dark); the counts in the pages' order, then the families in the drawn table's order; `uncounted`
  * each reading not taken, {page, viewport, scheme, family (null for the whole page), why}; the metrics in the counts'
  * order, then by `n`; `faults` each metrics problem, {page, viewport, scheme, kind, family, n, why}; `fonts` every
- * page reading's {rendered, files, frames, engines, error}, or null without metrics.
+ * page reading's {rendered, files, frames, engines, error}, or null without metrics; `crops` every page reading's
+ * {files, excluded, faults, ms}, or null without crops.
  */
-export async function runChecks({ theme, table, drawn = null, site, order, pages = order, jobs = 4, only = null, pageChecks = true, metrics = true, labels = {}, onTask = () => {} }) {
+export async function runChecks({ theme, table, drawn = null, site, order, pages = order, jobs = 4, only = null, pageChecks = true, metrics = true, labels = {}, crops = null, onTask = () => {} }) {
   const browser = await chromium.launch(process.env.HARNESS_CHROMIUM ? { executablePath: process.env.HARNESS_CHROMIUM } : {});
   site = { ...site, pages: order };
   const run = { theme, site, drawn, metrics: metrics && !!drawn, labels };
+  run.crops = run.metrics && crops?.dir ? crops : null;
   try {
     const tasks = [];
     for (const f of table.features) {
@@ -374,6 +385,7 @@ export async function runChecks({ theme, table, drawn = null, site, order, pages
       metrics: done.flatMap((r) => r.metrics ?? []),
       faults: done.flatMap((r) => r.faults ?? []),
       fonts: run.metrics ? done.map((r) => r.fonts).filter(Boolean) : null,
+      crops: run.crops ? done.map((r) => r.crops).filter(Boolean) : null,
       browserVersion: browser.version(),
     };
   } finally {

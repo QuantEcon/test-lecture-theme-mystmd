@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Build information — self-test</title>
+<script>/* @myst-theme/site's BlockingThemeLoader: the saved choice, else the preference */
+const saved = localStorage.getItem("myst:theme");
+const pref = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+document.documentElement.classList.add(saved ?? pref);</script>
+<style>body{margin:0;font:16px sans-serif} html.dark body{background:#1c1917;color:#ddd} article main{max-width:800px;margin:0 auto}
+article main p{font-size:18px} pre{margin:0}
+/* the metrics (D19): each measured box pinned in px */
+article main h1{margin:0;height:40px;font-size:32px;line-height:40px} .myst-jp-nb-block[id]{height:80px;overflow:hidden}</style></head>
+<body>
+<div><ul><li><button type="button" class="qe-toc-toggle" aria-label="Table of contents">toc</button></li>
+<li><button aria-label="Change contrast">contrast</button></li></ul></div>
+<!-- the crops: the build_info page records the build, not a lecture, and changes at every build, so none of its surfaces
+     is cropped; their metrics rows stay, with crop and sha256 empty -->
+<article class="article content"><main>
+<h1 class="pt-12 m-0">13<!-- -->. <!-- -->Build information</h1>
+<div class="prose-qetext-light"><p>Built from commit 0000000 (2026-01-01) by the self-test.</p></div>
+<div id="selftest-cell-build" class="myst-jp-nb-block relative group/block"><div class="myst-code relative group not-prose overflow-auto"><pre><code class="language-python">import sys; print(sys.version)</code></pre></div></div>
+</main></article>
+</body></html>

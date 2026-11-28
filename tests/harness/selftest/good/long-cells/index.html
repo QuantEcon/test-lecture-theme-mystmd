@@ -10,8 +10,11 @@ article main p{font-size:18px} .qe-collapse--input .qe-collapse__body{max-height
 <body>
 <div><ul><li><button type="button" class="qe-toc-toggle" aria-label="Table of contents">toc</button></li>
 <li><button aria-label="Change contrast">contrast</button></li></ul></div>
+<!-- the crops: a header fixed at the top of the window, outside the content, in a colour no other fixture draws; it lies
+     across the tall block below at any scroll, and is hidden while each shot is taken, so no crop may hold a pixel of it -->
+<div class="qe-selftest-header" style="position:fixed;top:0;left:0;right:0;height:48px;background:#ff00ff;z-index:10"></div>
 <article class="article content"><main>
-<p>A paragraph of lecture text, long enough to measure, with <a href="../">a link</a>.</p><div class="qe-collapse qe-collapse--input" data-expanded="false" style="--qe-collapse-cap:5.5em">
+<div class="prose-qetext-light"><p>A paragraph of lecture text, long enough to measure, with <a href="../">a link</a>.</p></div><div class="qe-collapse qe-collapse--input" data-expanded="false" style="--qe-collapse-cap:5.5em">
 <div class="qe-collapse__body"><pre>x_0 = 0
 x_1 = 1
 x_2 = 2
@@ -52,6 +55,17 @@ x_36 = 36
 x_37 = 37
 x_38 = 38
 x_39 = 39</pre></div><button class="qe-collapse__bar">Expand</button></div>
+<!-- the crops: a cell's block taller than every viewport -->
+<div id="selftest-cell-tall" class="myst-jp-nb-block relative group/block" style="height:1600px;overflow:hidden"><div class="myst-code relative group not-prose overflow-auto"><pre><code class="language-python">tall = True</code></pre></div></div>
+<!-- a cell timed by %%time: its block's visible text holds "Wall time:", and its output's does, so neither is cropped -->
+<div id="selftest-cell-time" class="myst-jp-nb-block relative group/block" style="height:120px;overflow:hidden"><div class="myst-code relative group not-prose overflow-auto"><pre><code class="language-python">%%time
+x = 1</code></pre></div><div data-name="outputs-container" class="max-w-full overflow-y-visible m-0 group not-prose relative text-left" style="height:60px;overflow:hidden"><div data-name="safe-output-stream"><div><pre aria-label="cell output stream" class="myst-jp-stream-output"><code><span>CPU times: user 2 ms, sys: 1 ms, total: 3 ms
+Wall time: 4 ms</span></code></pre></div></div></div></div>
+<!-- a cell with no input, whose outputs fill its block: two elements on one box (code-cell and cell-output), a crop each -->
+<div id="selftest-cell-out" class="myst-jp-nb-block relative group/block"><div data-name="outputs-container" class="max-w-full overflow-y-visible m-0 group not-prose relative text-left"><div style="height:60px;background:#888888"></div></div></div>
+<!-- a solution drawn as a dropdown: solution and solution-dropdown select the one element, cropped once, under
+     solution, the first of the two in the table's order -->
+<details id="selftest-sol-2" class="myst-exercise" style="display:block;height:48px;overflow:hidden"><summary class="myst-exercise-header"><div class="myst-exercise-title">Solution to Exercise 2</div></summary><div class="myst-exercise-body"><p>The answer.</p></div></details>
 <script>document.querySelector(".qe-collapse__bar").addEventListener("click", function () {
   const c = this.closest(".qe-collapse"); c.dataset.expanded = c.dataset.expanded === "true" ? "false" : "true"; });</script>
 </main></article>

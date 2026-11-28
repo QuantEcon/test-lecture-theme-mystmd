@@ -128,7 +128,10 @@ export const countKeyOf = (r) => [r.page, r.family, r.viewport, r.scheme].join("
 //   body_font_size, body_line_height   the same for the page's body text, the reference for the two above
 //   colour, background                 `#rrggbb`: the dominant text's background, composited, and its colour over it
 //   contrast          the WCAG 2 ratio of the two, to two decimals
-//   crop, sha256      the crop's path under crops/ and its SHA-256: empty until crops are taken (stage 2)
+//   crop, sha256      the crop's path under crops/ (`<family>/<page>-<viewport>-<scheme>-<n>.png`, the family and
+//                     `n` of the first row, in this file's order, whose surface is that element: one file per
+//                     element) and the file's SHA-256, both empty where no crop was taken (no crops, the build_info
+//                     page, a build-varying surface, a refused family id, a crop problem)
 export const METRIC_COLUMNS = ["page", "family", "viewport", "scheme", "n", "key", "width", "height", "column", "overflow", "text",
   "font_size", "line_height", "body_font_size", "body_line_height", "colour", "background", "contrast", "crop", "sha256"];
 
@@ -137,21 +140,23 @@ const RULES = {
   n: /^[1-9]\d*$/, key: /^((tex|code|heading|label):[0-9a-f]{12})?$/,
   width: NUM, height: NUM, column: NUM, overflow: /^\d+$/, text: /^[A-Za-z][^\s"',<>/=]*$/,
   font_size: NUM, line_height: /^(\d+(\.\d{1,2})?|normal)$/, body_font_size: NUM, body_line_height: /^(\d+(\.\d{1,2})?|normal)$/,
-  colour: /^#[0-9a-f]{6}$/, background: /^#[0-9a-f]{6}$/, contrast: /^\d+\.\d\d$/, crop: /^$/, sha256: /^$/,
+  colour: /^#[0-9a-f]{6}$/, background: /^#[0-9a-f]{6}$/, contrast: /^\d+\.\d\d$/,
+  crop: /^[a-z0-9-]+\/[A-Za-z0-9_-]+-(desktop|tablet|phone)-(light|dark)-[1-9]\d*\.png$/, sha256: /^[0-9a-f]{64}$/,
 };
 const TEXT_GROUP = ["text", "font_size", "colour", "background", "contrast"];
 const BODY_GROUP = ["body_font_size", "body_line_height", "column"];
+const CROP_GROUP = ["crop", "sha256"];
 
 /**
  * The values of a metrics row that break the writer's rules: { columns, groups }, the columns whose value is not one
- * the column takes, and the groups (the dominant text's, the body text's) taken in part. Empty lists for a sound row.
+ * the column takes, and the groups (the dominant text's, the body text's, the crop's) taken in part. Empty lists for a sound row.
  */
 export function metricRowFaults(r) {
   const v = Object.fromEntries(METRIC_COLUMNS.map((c) => [c, r[c] == null ? "" : String(r[c])]));
   const columns = Object.entries(RULES).filter(([c, re]) => v[c] !== "" && !re.test(v[c])).map(([c]) => c);
   if (v.n === "") columns.push("n");
   if (v.text === "" && v.line_height !== "") columns.push("line_height");
-  const groups = [TEXT_GROUP, BODY_GROUP].filter((g) => { const empty = g.filter((c) => v[c] === "" || columns.includes(c)); return empty.length && empty.length < g.length; });
+  const groups = [TEXT_GROUP, BODY_GROUP, CROP_GROUP].filter((g) => { const empty = g.filter((c) => v[c] === "" || columns.includes(c)); return empty.length && empty.length < g.length; });
   return { columns, groups };
 }
 
