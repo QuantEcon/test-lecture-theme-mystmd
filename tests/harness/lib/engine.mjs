@@ -24,6 +24,30 @@ export function fontWait(value) {
 }
 const FONT_WAIT = fontWait(process.env.HARNESS_FONT_WAIT);
 
+/** Does every promise in `list` settle within `ms`? */
+async function within(list, ms) {
+  let timer = null;
+  const done = await Promise.race([Promise.allSettled(list).then(() => true), new Promise((r) => { timer = setTimeout(() => r(false), ms); })]);
+  clearTimeout(timer);
+  return done;
+}
+
+/**
+ * Wait for `list`, which grows while it is waited for (a font asked for when another loaded), against one deadline:
+ * every promise in it is waited for, then again for those added since, with a pause of `pause` ms after each round for
+ * a request the last answer led to, until a round adds none or the deadline comes. True when every promise in the list
+ * has settled by then; false when one has not (a round that timed out, or a list still growing at the deadline).
+ */
+export async function settleGrowing(list, deadline, pause = 250) {
+  const left = () => Math.max(0, deadline - Date.now());
+  for (let seen = -1; seen < list.length && left() > 0;) {
+    seen = list.length;
+    if (!await within(list.slice(), left())) return false;
+    await new Promise((r) => setTimeout(r, Math.min(pause, left())));
+  }
+  return within(list.slice(), 0);
+}
+
 function watch(page) {
   const log = { console: [], pageErrors: [], failed: [] };
   page.on("console", (m) => log.console.push({ type: m.type(), text: m.text(), url: m.location()?.url ?? "" }));
@@ -164,15 +188,13 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     // frame's font is listed by its address from its request, so one still on its way when the fonts are read is listed
     // too; its answer's hash replaces it when the bytes come
     const requested = new Map();
+    // load()'s retry, a new document: the font requests the first one left pending will never settle, and are no
+    // longer this reading's. Only the retry drops them: a navigation the page makes that leaves it in place (a 204 or
+    // 205 answer, a download) or a frame's navigation leaves a font still loading pending, to be waited for or named
+    const dropPending = () => { for (const [r, x] of requested) if (x.main) { x.resolve(); requested.delete(r); } };
     if (run.metrics) {
       page.on("request", (q) => {
         try {
-          // a new document in the main frame (load()'s retry navigates again): the font requests the document before it
-          // left pending will never settle, and are no longer this reading's
-          if (q.isNavigationRequest() && q.frame() === page.mainFrame()) {
-            for (const [r, x] of requested) if (x.main) { x.resolve(); requested.delete(r); }
-            return;
-          }
           if (q.resourceType() !== "font") return;
           const main = q.frame() === page.mainFrame();
           if (!main) frameFonts.add(fontFile(q.url(), site));
@@ -205,17 +227,21 @@ async function pageTask(browser, run, stem, viewport, scheme) {
       })());
     });
     // a main-frame font requested and never answered (a network failure, a redirect to nowhere): a fonts problem, as
-    // the fingerprint lacks it; one that was answered and then failed is the body's problem above
+    // the fingerprint lacks it; one that was answered and then failed is the body's problem above (Chrome answers a
+    // font that answers 404 and then aborts it: answered, so no problem here). Only a main-frame font's failure is
+    // waited for: any other request that fails (a beacon, a fetch that retries) is no font, and never holds the wait
     if (run.metrics) page.on("requestfailed", (q) => {
+      let mainFont = false;
+      try { mainFont = q.resourceType() === "font" && q.frame() === page.mainFrame(); } catch {}
+      if (!mainFont) return;
       fontBodies.push((async () => {
         try {
-          if (q.resourceType() !== "font" || q.frame() !== page.mainFrame()) return;
           if (await q.response().catch(() => null)) return;
           fontFaults.push(`the font ${fontFile(q.url(), site)} was requested and never answered: ${q.failure()?.errorText ?? "no answer"}`);
         } catch {}
       })());
     });
-    const nav = await load(page, site.url + theme.pagePath(stem));
+    const nav = await load(page, site.url + theme.pagePath(stem), { beforeRetry: run.metrics ? dropPending : null });
     if (!nav.ok) {
       const why = `the page did not load: ${nav.detail}`;
       return { rows: rowsOf(base, checks, "error", why), ...notTaken(drawn, where, why) };
@@ -277,23 +303,10 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     let fonts = null;
     if (run.metrics && drawn) {
       const font = (why) => faults.push({ ...where, kind: "fonts", family: null, n: null, why });
-      const within = async (list, ms) => {
-        let timer = null;
-        const done = await Promise.race([Promise.allSettled(list).then(() => true), new Promise((r) => { timer = setTimeout(() => r(false), ms); })]);
-        clearTimeout(timer);
-        return done;
-      };
       // the main frame's font requests, and their answers' bytes, waited for against one deadline, again while more
-      // come in (with a moment, after each round, for a request the last answer led to: a font asked for when another
+      // come in (with 250 ms, after each round, for a request the last answer led to: a font asked for when another
       // loaded); each request still pending at the deadline is a fonts problem, named
-      const deadline = Date.now() + FONT_WAIT;
-      const left = () => Math.max(0, deadline - Date.now());
-      let all = true;
-      for (let seen = -1; seen < fontBodies.length;) {
-        seen = fontBodies.length;
-        if (!await within(fontBodies.slice(), left())) { all = false; break; }
-        await new Promise((r) => setTimeout(r, Math.min(250, left())));
-      }
+      const all = await settleGrowing(fontBodies, Date.now() + FONT_WAIT);
       const late = [...requested.values()].filter((x) => x.main).map((x) => x.name);
       for (const name of late) font(`the font ${name} was not read in ${FONT_WAIT / 1000} s, so the fingerprint lacks it`);
       if (!all && !late.length) font(`the font files' bytes were not all read in ${FONT_WAIT / 1000} s, so the fingerprint may lack some`);

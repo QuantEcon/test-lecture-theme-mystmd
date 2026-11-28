@@ -67,10 +67,11 @@ import { runChecks } from "../lib/engine.mjs";
 import { chromium } from "@playwright/test";
 import YAML from "yaml";
 import { serve } from "../lib/server.mjs";
-import { oneLine } from "../lib/util.mjs";
+import { loadTimeout, oneLine } from "../lib/util.mjs";
 import { readDrawn, readTable } from "../lib/table.mjs";
-import { fontWait } from "../lib/engine.mjs";
-import { bodyText, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
+import { fontWait, settleGrowing } from "../lib/engine.mjs";
+import { docutilsId, mystIdentifier } from "../lib/labels.mjs";
+import { bodyText, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, optionLabels, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
 import theme from "../theme.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -288,6 +289,10 @@ body{margin:0;font:16px sans-serif;color:#000000;background:#ffffff} .s{display:
 <h1 class="u-h1m">2<!-- -->. <!-- -->Lists<a class="select-none" aria-label="Link to this Section" href="#">¶</a></h1><h1 class="u-h1m">2. Lists</h1><h1 class="u-h1m">1984<!-- --> and <!-- -->other books</h1>
 <h2 class="s u-short-s" style="font-size:16px;line-height:20px;color:#000000"><span class="section-number" style="line-height:30px">12.3. </span>A</h2>
 <h2 class="s u-short-m" style="font-size:16px;color:#000000"><span class="mr-3 select-none" style="line-height:30px">12.3</span><span class="heading-text" style="line-height:20px">A</span></h2>
+<div class="s" id="skip-in"><span class="u-skip"><b style="color:#111111">abcdefgh</b></span><span style="color:#222222">ab</span></div>
+<div class="s" id="both"><i-g>abcdef</i-g></div>
+<div class="s" id="secnum"><span class="section-number" style="color:#111111">abcdefgh</span><span style="color:#222222">ab</span></div>
+<h2 class="s" id="selnest" style="font-size:16px;color:#000000"><span class="heading-text"><span class="select-none" style="color:#111111">abcdefgh</span>A</span></h2>
 </body></html>`;
 const UNIT_THEME = { content: "body", glyphs: "i-g", sourceOf: function sourceOf() { return {}; } };
 const THROWING_THEME = { content: "body", glyphs: null, sourceOf: function sourceOf() { throw new Error("a source that throws, deliberately"); } };
@@ -330,6 +335,38 @@ async function unitChecks() {
     [...labelsIn(":::{figure} a.png\n---\nname: #x\n---\n:::\n:::{figure} b.png\n---\nname: \"#y\"\n---\n:::\n:::{figure} c.png\n---\nname: fig#1\n---\n:::\n")].sort(), ["#y", "fig#1"]);
   eq("fonts: HARNESS_FONT_WAIT sets the wait only to a finite number of ms in (0, 600000]", ["Infinity", String(2 ** 31), "1500", "0", "abc", undefined, "600000", "600001"].map(fontWait),
     [15000, 15000, 1500, 15000, 15000, 15000, 600000, 15000]);
+  eq("load: HARNESS_LOAD_TIMEOUT sets a load's wait only to a finite number of ms in (0, 600000]", ["Infinity", "5000", "0", "abc", undefined, "600000", "600001"].map(loadTimeout),
+    [60000, 5000, 60000, 60000, 60000, 600000, 60000]);
+  // the wait for a list of font requests that grows while it is waited for (engine.mjs's settleGrowing): a request
+  // the last answer led to, 100 ms on, is still waited for (its 250 ms pause; none, or one of 0 ms, misses it); a list
+  // that never stops growing ends at the deadline; and a request that never settles makes it false at the deadline
+  const pauseMs = (ms) => new Promise((r) => setTimeout(r, ms));
+  {
+    const list = [], led = { settled: false };
+    list.push(pauseMs(30).then(() => { setTimeout(() => list.push(pauseMs(10).then(() => { led.settled = true; })), 100); }));
+    eq("fonts: the wait waits for a request the last answer led to, 100 ms on", { all: await settleGrowing(list, Date.now() + 2000), led: led.settled, requests: list.length }, { all: true, led: true, requests: 2 });
+  }
+  {
+    const list = [Promise.resolve()], started = Date.now();
+    const growing = Array.from({ length: 4 }, () => setInterval(() => list.push(Promise.resolve()), 0));
+    const r = await Promise.race([settleGrowing(list, Date.now() + 300).then(() => Date.now() - started < 1500), pauseMs(3000).then(() => "still waiting after 3 s")]);
+    growing.forEach(clearInterval);
+    eq("fonts: a wait whose list never stops growing ends at its deadline", r, true);
+  }
+  {
+    const started = Date.now();
+    eq("fonts: a wait with a request that never settles is false at its deadline", [await settleGrowing([new Promise(() => {})], Date.now() + 200), Date.now() - started < 1000], [false, true]);
+  }
+  // the ids each stack gives a label: docutils' make_id writes ø as o, drops trailing hyphens and folds compatibility
+  // forms (NFKD: the ligature ﬁ, a superscript two); mystmd's identifier drops curly quotes as it does straight ones
+  eq("labels: docutils' make_id: ø as o, trailing hyphens dropped, compatibility forms folded", [docutilsId("Søren"), docutilsId("Step 2!"), docutilsId("ﬁgure x²")], ["soren", "step-2", "figure-x2"]);
+  eq("labels: mystmd's identifier drops curly quotes and straight ones", mystIdentifier("It’s “x” 'y'"), "its x y");
+  // a directive's YAML options, read as YAML: a flow list is no label, a block scalar is its text, `name:fig` is no
+  // key, and a block that is not YAML gives none
+  eq("labels: a directive's YAML options as YAML reads them: a list, a block scalar, no space after the colon, not YAML",
+    [optionLabels("label: [a]"), optionLabels("name: >-\n  fig-x\n"), optionLabels("name:fig"), optionLabels("label: [a\n  b: : :")], [[], ["fig-x"], [], []]);
+  eq("labels: a page's directives' YAML options, read as YAML",
+    [...labelsIn(":::{figure} a.png\n---\nlabel: [a]\n---\n:::\n:::{figure} b.png\n---\nname: >-\n  fig-x\n---\n:::\n:::{figure} c.png\n---\nname:fig\n---\n:::\n")], ["fig-x"]);
   const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
   eq("labels: a YAML value with a # in it is read whole, and the label it shares an id with keys on neither stack", [...W.keys()], []);
   eq("labels: a display label with a leading digit takes no other label's id", [...new Set(V.values())].sort(), ["1st-order", "equation-st-order"]);
@@ -403,6 +440,10 @@ async function unitChecks() {
     eq("theme: a heading reads as its own text, however short beside its number", pick(await one(theme.side === "sphinx" ? ".u-short-s" : ".u-short-m", theme), ["text", "line_height"]),
       { text: theme.side === "sphinx" ? "h2" : "span", line_height: 20 });
     eq("measure: lengths to 1/100 px", pick(await one("#frac"), ["width", "height"]), { width: 100.13, height: 20.5 });
+    eq("measure: text inside an element textSkip names is left out, not only the element's own", pick(await one("#skip-in", { ...UNIT_THEME, textSkip: "span.u-skip" }), ["colour"]), { colour: "#222222" });
+    eq("measure: an element's text and its ::before glyphs are counted apart: the text, the larger, has a line height", pick(await one("#both"), ["text", "line_height"]), { text: "i-g", line_height: "normal" });
+    eq("theme: a section number outside a heading is text like any other, as is a heading's .select-none that is not its own number",
+      [pick(await one("#secnum", theme), ["colour"]), pick(await one("#selnest", theme), ["colour"])], [{ colour: "#111111" }, { colour: "#111111" }]);
     let badGlyphs = null;
     try { badGlyphs = await one("#tie", { content: "body", glyphs: ":::", sourceOf: function sourceOf() { return {}; } }); } catch (e) { badGlyphs = { threw: oneLine(e.message, 80) }; }
     eq("measure: measures that throw keep the surface, with the fault, and no measures", { n: badGlyphs?.n, fault: !!badGlyphs?.fault, width: badGlyphs?.width ?? null, threw: badGlyphs?.threw ?? null }, { n: 1, fault: true, width: null, threw: null });
@@ -704,9 +745,14 @@ async function fontCheck(goodDir, base) {
 // a fonts problem), one through a 302 that leads to a port that refuses it (requested and never answered: a fonts
 // problem), three through a 302, a 307 and a 308 to a real font (the answer they lead to hashed, no problem), and one
 // whose bytes are held back, used once the page has settled so its fonts.ready never waits for it (not read within
-// the wait, which HARNESS_FONT_WAIT shortens to 1.5 s here: a fonts problem); and a frame whose font's answer breaks
-// and another never answered (no problem). On intro, only a frame whose font's bytes are held back: listed by its address, no problem, and not
-// waited for in the main frame's wait. A frame's fonts never enter the fingerprint.
+// the wait, which HARNESS_FONT_WAIT shortens to 3 s here: a fonts problem); and a frame whose font's answer breaks
+// and another never answered (no problem). On intro: a frame whose font's bytes are held back (listed by its address,
+// no problem, and not waited for in the main frame's wait), a font that answers 404 (answered, then aborted by Chrome:
+// listed with a hash, no problem), and a font held back across a frame's navigation and a navigation of the page's
+// own that a 204 answers (neither is load()'s retry, so it stays the reading's: a fonts problem). A frame's fonts never
+// enter the fingerprint. A second run reads math, whose first load is held (load()'s retry, HARNESS_LOAD_TIMEOUT at
+// 5 s), with a chain of two fonts only the wait's pause sees whole, fetches that fail every 100 ms, and a font asked
+// for 3 s on, which a wait that ends when its fonts are in never sees.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
 function serveBreaking(dir, base, refused) {
   let firstHeld = 0;
@@ -722,23 +768,25 @@ function serveBreaking(dir, base, refused) {
       setTimeout(() => res.socket?.destroy(), 50);
       return;
     }
-    if (/^fonts\/(held(-frame)?|late-b)\.woff2$/.test(rel) || (rel === "fonts/first-held.woff2" && !firstHeld++)) {
+    if (/^fonts\/(held(-frame|-nav)?|late-b)\.woff2$/.test(rel) || (rel === "fonts/first-held.woff2" && !firstHeld++)) {
       // the headers and 2 KB, and the rest held back until the reading's browser goes: Chrome reports a font's answer
-      // only with its last byte, so all the harness sees is the request (first-held: only the first time it is asked)
+      // only with its last byte, so all the harness sees is the request (first-held: only the first time it is asked;
+      // after that it is the site's file)
       res.writeHead(200, { "Content-Type": "font/woff2", "Content-Length": "65536", "Cache-Control": "no-store" });
       res.write(Buffer.alloc(2048, 120));
       return;
     }
-    const after = { "fonts/late-a.woff2": 1500, "fonts/finish.woff2": 1000, "fonts/late-c.woff2": 1500, "fonts/late-d.woff2": 500 }[rel];
+    const after = { "fonts/late-a.woff2": 1500, "fonts/finish.woff2": 1000, "fonts/late-c.woff2": 1500, "fonts/late-d.woff2": 500, "fonts/chain-a.woff2": 1000 }[rel];
     if (after) {
       // the whole font, after a while: late-a and late-c 1.5 s (late-b and late-d are asked for when they end), finish
-      // 1 s, late-d 0.5 s
+      // and chain-a 1 s (chain-b is asked for 100 ms after chain-a ends), late-d 0.5 s
       res.writeHead(200, { "Content-Type": "font/woff2", "Content-Length": "20", "Cache-Control": "no-store" });
       setTimeout(() => res.end(`not a font: ${rel.slice(6, 12).padEnd(8)}`), after);
       return;
     }
     if (rel === "fonts/reset.woff2") { req.socket.destroy(); return; }
     if (rel === "poll") return; // a long-poll: never answered
+    if (rel === "nocontent") { res.writeHead(204).end(); return; } // a navigation that leaves the page where it is
     const hop = /^fonts\/r(30[278])\.woff2$/.exec(rel);
     if (hop) { res.writeHead(Number(hop[1]), { Location: `${base}fonts/real.woff2`, "Cache-Control": "no-store" }).end(); return; }
     if (rel === "fonts/refused.woff2") { res.writeHead(302, { Location: `http://127.0.0.1:${refused}/refused.woff2`, "Cache-Control": "no-store" }).end(); return; }
@@ -778,7 +826,18 @@ async function brokenFontCheck(goodDir, base) {
 (function wait() { if (${where}.__harnessSig === undefined) return setTimeout(wait, 50); const s = document.createElement("style"); s.textContent = "@font-face{font-family:SelftestHeld;src:url(${base}fonts/${font}.woff2)}"; document.head.append(s); const p = document.createElement("p"); p.style.fontFamily = "SelftestHeld"; p.textContent = "text in a font whose bytes are held back"; document.body.append(p); })();</script>`;
     await writeFile(join(dir, "frame-broken.html"), `<!doctype html><html><head><meta charset="utf-8"><style>@font-face{font-family:SelftestFrameBroken;src:url(${base}fonts/broken-frame.woff2)}@font-face{font-family:SelftestFrameRefused;src:url(${base}fonts/refused.woff2)}</style></head><body><p style="font-family:SelftestFrameBroken">a frame's text</p><p style="font-family:SelftestFrameRefused">and a font it never gets</p></body></html>`);
     const mathFile = join(dir, theme.pagePath("math").endsWith("/") ? join(theme.pagePath("math"), "index.html") : theme.pagePath("math"));
-    await writeFile(mathFile, (await readFile(mathFile, "utf8")).replace(main, `<style>@font-face{font-family:SelftestFirstHeld;src:url(${base}fonts/first-held.woff2)}</style><p style="font-family:SelftestFirstHeld">text in a font held on its first request</p>${main}`));
+    // math, the second run's page: first-held, held on its first request only and the site's own file after that; from
+    // when the harness starts measuring, chain-a (1 s), and 100 ms after it ends chain-b, which only the wait's 250 ms
+    // pause sees asked for; once the page has settled, a fetch to the refused port every 100 ms, no font, which must
+    // never keep the wait going;
+    // and late-e, asked for 3 s on, long after a wait that ends when its fonts are in, so never waited for
+    for (const f of ["first-held", "chain-b", "late-e"]) await writeFile(join(dir, "fonts", `${f}.woff2`), `not a font: ${f}`);
+    const chain = `<script>(function wait() { if (window.__harnessSig === undefined) return setTimeout(wait, 50); setInterval(() => fetch("http://127.0.0.1:${refused}/poll").catch(() => {}), 100); })();
+(function wait() { if (window.__harnessText === undefined) return setTimeout(wait, 20);
+  const a = new FontFace("SelftestChainA", "url(${base}fonts/chain-a.woff2)"); document.fonts.add(a);
+  a.load().catch(() => {}).finally(() => setTimeout(() => { const b = new FontFace("SelftestChainB", "url(${base}fonts/chain-b.woff2)"); document.fonts.add(b); b.load().catch(() => {}); }, 100));
+  setTimeout(() => { const e = new FontFace("SelftestLateE", "url(${base}fonts/late-e.woff2)"); document.fonts.add(e); e.load().catch(() => {}); }, 3000); })();</script>`;
+    await writeFile(mathFile, (await readFile(mathFile, "utf8")).replace(main, `<style>@font-face{font-family:SelftestFirstHeld;src:url(${base}fonts/first-held.woff2)}</style><p style="font-family:SelftestFirstHeld">text in a font held on its first request</p>${main}`).replace("</body>", `${chain}\n</body>`));
     await writeFile(join(dir, "frame-held.html"), `<!doctype html><html><head><meta charset="utf-8"></head><body><p>a frame's text</p>${late("held-frame", "parent")}</body></html>`);
     const faces = ["broken", "refused", "r302", "r307", "r308"].map((f) => `@font-face{font-family:Selftest-${f};src:url(${base}fonts/${f}.woff2)}`).join("");
     const uses = ["broken", "refused", "r302", "r307", "r308"].map((f) => `<p style="font-family:Selftest-${f}">text in the font ${f}</p>`).join("");
@@ -797,7 +856,16 @@ async function brokenFontCheck(goodDir, base) {
 (function wait() { if (window.__harnessText === undefined) return setTimeout(wait, 20);
   const c = new FontFace("SelftestLateC", "url(${base}fonts/late-c.woff2)"); document.fonts.add(c);
   c.load().catch(() => {}).finally(() => { const d = new FontFace("SelftestLateD", "url(${base}fonts/late-d.woff2)"); document.fonts.add(d); d.load().catch(() => {}); }); })();</script>`;
-    await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<style>@font-face{font-family:SelftestReset;src:url(${base}fonts/reset.woff2)}</style><p style="font-family:SelftestReset">text in a font whose connection fails</p><iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${poll}\n</body>`));
+    // and a font that answers 404 (Chrome answers it, then aborts it: answered, so listed, with the hash of the body it
+    // read, and no problem); and, from when the harness starts measuring, held-nav, whose bytes are held back, then a
+    // frame's navigation and a navigation of the page's own that a 204 answers, so the page stays where it is: neither
+    // is load()'s retry, so held-nav stays this reading's, not read in the wait, and named
+    await writeFile(join(dir, "frame-plain.html"), `<!doctype html><html><head><meta charset="utf-8"></head><body><p>a frame that navigates</p></body></html>`);
+    const navs = `<script>(function wait() { if (window.__harnessText === undefined) return setTimeout(wait, 20);
+  const h = new FontFace("SelftestHeldNav", "url(${base}fonts/held-nav.woff2)"); document.fonts.add(h); h.load().catch(() => {});
+  setTimeout(() => { document.querySelector("#selftest-nav-frame").src = "${base}frame-plain.html?again"; }, 200);
+  setTimeout(() => { location.href = "${base}nocontent"; }, 300); })();</script>`;
+    await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<style>@font-face{font-family:SelftestReset;src:url(${base}fonts/reset.woff2)}@font-face{font-family:SelftestMissing;src:url(${base}fonts/missing.woff2)}</style><p style="font-family:SelftestReset">text in a font whose connection fails</p><p style="font-family:SelftestMissing">text in a font that answers 404</p><iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe><iframe id="selftest-nav-frame" src="${base}frame-plain.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${poll}\n${navs}\n</body>`));
     server = await serveBreaking(dir, base, refused);
     const out = join(work, "out");
     const r = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
@@ -814,30 +882,38 @@ async function brokenFontCheck(goodDir, base) {
       held: on(DRAWN_PAGE, /the font fonts\/held\.woff2 was not read in 3 s/),
       lateB: on(DRAWN_PAGE, /the font fonts\/late-b\.woff2 was not read in 3 s/),
       reset: on("intro", /the font fonts\/reset\.woff2 was requested and never answered/),
+      heldNav: on("intro", /the font fonts\/held-nav\.woff2 was not read in 3 s/),
     };
-    if (Object.values(want).some((n) => n !== 6) || fonts.length !== 30)
-      problems.push(`expected, in each reading, on ${DRAWN_PAGE} the font whose answer breaks, the one never answered and the two still on their way at the wait's end (one asked for while the harness waited), and on intro the one whose connection fails, as fonts problems, and nothing else (no hop, no frame's font, no font that came in time, no "not all read", nothing for intro's long-poll), got ${JSON.stringify({ want, others: fonts.filter((x) => !/broken\.woff2|refused\.woff2|held\.woff2|late-b\.woff2|reset\.woff2/.test(x.why)).map((x) => `${x.page}: ${x.why}`).slice(0, 4) }).slice(0, 500)}`);
+    if (Object.values(want).some((n) => n !== 6) || fonts.length !== 36)
+      problems.push(`expected, in each reading, on ${DRAWN_PAGE} the font whose answer breaks, the one never answered and the two still on their way at the wait's end (one asked for while the harness waited), and on intro the one whose connection fails and the one held across a frame's navigation and one a 204 answers, as fonts problems, and nothing else (no hop, no frame's font, no font that came in time, no 404, no "not all read", nothing for intro's long-poll), got ${JSON.stringify({ want, others: fonts.filter((x) => !/broken\.woff2|refused\.woff2|held(-nav)?\.woff2|late-b\.woff2|reset\.woff2/.test(x.why)).map((x) => `${x.page}: ${x.why}`).slice(0, 4) }).slice(0, 500)}`);
     const f = prov?.environment?.fonts;
     if (!f?.files?.includes("fonts/broken.woff2") || !f?.files?.some((x) => /^fonts\/real\.woff2 sha256:[0-9a-f]{12}$/.test(x)) || f?.files?.some((x) => /^fonts\/r30[278]/.test(x))
-      || ["late-a", "finish", "late-c", "late-d"].some((n) => !f?.files?.some((x) => new RegExp(`^fonts/${n}\\.woff2 sha256:[0-9a-f]{12}$`).test(x))) || f?.files?.some((x) => /held|late-b|reset/.test(x)))
-      problems.push(`expected the font whose answer breaks listed by its address, the 302, 307 and 308 as the font they lead to, and the fonts that came while the harness waited with their hash, and none still on its way or never answered, got ${JSON.stringify(f?.files).slice(0, 400)}`);
+      || ["late-a", "finish", "late-c", "late-d", "missing"].some((n) => !f?.files?.some((x) => new RegExp(`^fonts/${n}\\.woff2 sha256:[0-9a-f]{12}$`).test(x))) || f?.files?.some((x) => /held|late-b|reset/.test(x)))
+      problems.push(`expected the font whose answer breaks listed by its address, the 302, 307 and 308 as the font they lead to, the fonts that came while the harness waited and the one that answers 404 with their hash, and none still on its way or never answered, got ${JSON.stringify(f?.files).slice(0, 400)}`);
     const frames = ["fonts/broken-frame.woff2", "fonts/held-frame.woff2", `http://127.0.0.1:${refused}/refused.woff2`];
     if (JSON.stringify(f?.frame_files) !== JSON.stringify(frames))
       problems.push(`expected the frames' fonts listed apart, exactly: the one whose answer breaks and the one held by their address, and the one never answered by where it was sent, got ${JSON.stringify(f?.frame_files).slice(0, 300)}`);
-    // load()'s retry: math's font is held on its first request, so the reading that asks first loads the page again, and
-    // the font the first document left pending is no longer that reading's: no fonts problem, and the font hashed
-    const out2 = join(work, "out-retry");
+    // load()'s retry: math's font is held on its first request, so the reading that asks first loads the page again
+    // (HARNESS_LOAD_TIMEOUT shortens the first load's wait to 5 s), and the font the first document left pending is no
+    // longer that reading's: no fonts problem, and the font hashed, as the site's own file answers it the second time.
+    // With HARNESS_FONT_WAIT at 6 s: chain-b, asked for 100 ms after chain-a ends, is waited for and hashed (the 250 ms
+    // pause), and late-e, asked for 3 s on, is not, as neither the failing fetches nor anything else keeps the wait going
+    const out2 = join(work, "out-retry"), started2 = Date.now();
     const r2 = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
-      "--only", "header-title", "--pages", "math", "--quiet", "--out", out2], quietEnv({ HARNESS_FONT_WAIT: "3000" }));
+      "--only", "header-title", "--pages", "math", "--quiet", "--out", out2], quietEnv({ HARNESS_FONT_WAIT: "6000", HARNESS_LOAD_TIMEOUT: "5000" }));
     const prov2 = await provenanceOf(out2);
-    const fonts2 = (prov2?.metrics?.faults ?? []).filter((x) => x.kind === "fonts");
-    if (r2.status !== 0 || fonts2.length || !prov2?.environment?.fonts?.files?.some((x) => /^fonts\/first-held\.woff2 sha256:[0-9a-f]{12}$/.test(x)))
-      problems.push(`expected the reading whose first load timed out on a held font to load again with no fonts problem and the font hashed, got ${JSON.stringify({ exit: r2.status, faults: fonts2.map((x) => x.why), files: prov2?.environment?.fonts?.files }).slice(0, 400)}`);
+    const fonts2 = (prov2?.metrics?.faults ?? []).filter((x) => x.kind === "fonts"), files2 = prov2?.environment?.fonts?.files ?? [];
+    const seconds2 = Math.round((Date.now() - started2) / 1000);
+    // the first load's 5 s, against the 60 s it waits without HARNESS_LOAD_TIMEOUT: well apart
+    if (seconds2 >= 45) problems.push(`expected the run whose first load is held to take well under the 60 s a load waits by default, HARNESS_LOAD_TIMEOUT shortening it to 5 s, got ${seconds2} s`);
+    const hashed = (n) => files2.some((x) => new RegExp(`^fonts/${n}\\.woff2 sha256:[0-9a-f]{12}$`).test(x));
+    if (r2.status !== 0 || fonts2.length || !hashed("first-held") || !hashed("chain-a") || !hashed("chain-b") || files2.some((x) => x.includes("late-e")))
+      problems.push(`expected the reading whose first load timed out on a held font to load again with no fonts problem and the font hashed, chain-a and chain-b hashed, and late-e not waited for, got ${JSON.stringify({ exit: r2.status, faults: fonts2.map((x) => x.why), files: files2 }).slice(0, 400)}`);
   } finally {
     await server?.close();
     await rm(work, { recursive: true, force: true });
   }
-  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is still on its way at the wait's end are fonts problems, named; a 302, 307 or 308, a font that came while the harness waited, a frame's fonts, a long-poll and a font left behind by a page loaded again are none${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is still on its way at the wait's end (a 204 navigation and a frame's leave it the reading's) are fonts problems, named; a 302, 307 or 308, a 404, a font that came while the harness waited (one asked for in its pause too), a frame's fonts, a long-poll, failing fetches and a font left behind by a page loaded again are none, and the wait ends when its fonts are in${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
 }

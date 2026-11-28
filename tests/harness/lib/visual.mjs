@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import YAML from "yaml";
 import { LABEL_IDS } from "./labels.mjs";
 import { harnessFiltered, harnessShown, inPage } from "./util.mjs";
 
@@ -245,7 +246,7 @@ export const KEY_RULES = {
   tex: "the maths' TeX, with \\begin and \\end of split, equation, align, aligned, gather and gathered, \\tag{…}, \\label{…}, \\nonumber, \\notag, the spacing commands (\\, \; \\: \\! \\> and a backslash before a space; \\quad, \\qquad, \\thinspace and their kin; ~) and all whitespace removed; a line break \\\\ kept",
   code: "the code a cell or code block shows as its input (never its output, nor its line numbers), all whitespace removed",
   heading: "the heading's text without its number or permalink, each inline maths element in it replaced by its TeX normalised as the TeX rule does (so a heading with maths keys the same on both stacks), all whitespace removed, lower-cased",
-  label: "the source label whose id is the one at the surface's own label site (the surface, or the wrapper the theme draws round it: Sphinx's div.math round a display, mystmd's block round one): a label an author wrote in the page's source (lectures/<page>.md: (label)=, :label:, :name:, a directive's YAML options' label: or name:, $$ … $$ (label), \\label{…}, a footnote's [^label]), and an id the stack gives that label (theme.mjs's labelIds, from lib/labels.mjs: docutils' make_id, `equation-` for a display and the label as written on Sphinx; mystmd's createHtmlId of normalizeIdentifier, and that identifier, which a footnote's id carries after `fn-`, on mystmd), and no label that either stack would give an id another label of the page's takes; so no generated id becomes a key, no surface takes another's label, and the same source gives the same key on both stacks and at every build. The label as written, its whitespace collapsed, trimmed and lower-cased",
+  label: "the source label whose id is the one at the surface's own label site (the surface, or the wrapper the theme draws round it: Sphinx's div.math round a display, mystmd's block round one, and myst-theme's figure.fig-table round a table directive): a label an author wrote in the page's source (lectures/<page>.md: (label)=, :label:, :name:, a directive's YAML options' label: or name:, $$ … $$ (label), \\label{…}, a footnote's [^label]), and an id the stack gives that label (theme.mjs's labelIds, from lib/labels.mjs: docutils' make_id, `equation-` for a display and the label as written on Sphinx; mystmd's createHtmlId of normalizeIdentifier, and that identifier, which a footnote's id carries after `fn-`, on mystmd), and no label that either stack would give an id another label of the page's takes; so no generated id becomes a key, no surface takes another's label, and the same source gives the same key on both stacks and at every build. The label as written, its whitespace collapsed, trimmed and lower-cased",
   hash: "<kind>:<the first 12 hexadecimal digits of the SHA-256 of the normalised text, as UTF-8>",
 };
 
@@ -288,9 +289,25 @@ export function labelSites(labels, idsOf = (l) => [l], stacks = Object.values(LA
 // The labels an author writes in a MyST page: a target `(label)=`, a directive's `:label:` or `:name:`, an equation's
 // `$$ … $$ (label)`, a `\label{…}` in TeX, and a footnote's definition `[^label]:`; and, in a directive's options written
 // as YAML (a `---` block straight after its opening line), a `label:` or `name:` at any depth (a code cell's
-// `mystnb.figure.name`), quoted or bare, a bare value starting with `#` being YAML's comment, not a label. A page's front matter is no directive's: its kernelspec `name:` is no label.
+// `mystnb.figure.name`) whose value is a string, read as YAML reads it (a library, not a pattern: quoted or bare, a
+// block scalar, a comment after the value or a bare `#` being none, `name:fig` no key at all, `label: [a]` a list and
+// no label; a block that is not YAML gives none, as MyST then takes no options from it). A page's front matter is no
+// directive's: its kernelspec `name:` is no label.
 const OPTION_BLOCK = /^[ \t]*(?:`{3,}|:{3,}|~{3,})\{[^}\n]+\}[^\n]*\n[ \t]*---[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*---[ \t]*\r?$/gm;
-const OPTION_LABEL = /^[ \t]*(?:label|name):[ \t]*(?:"([^"\s]+)"|'([^'\s]+)'|([^"'\s#][^"'\s]*))(?:[ \t]+#.*)?[ \t]*\r?$/gm;
+const OPTION_KEYS = new Set(["label", "name"]);
+/** The labels in one directive's YAML options: every `label:` or `name:` at any depth whose value is a string. */
+export function optionLabels(block) {
+  let doc;
+  try { doc = YAML.parse(String(block), { uniqueKeys: false }); } catch { return []; }
+  const out = [];
+  const walk = (v) => {
+    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    if (!v || typeof v !== "object") return;
+    for (const [k, x] of Object.entries(v)) { if (OPTION_KEYS.has(k) && typeof x === "string") out.push(x); else walk(x); }
+  };
+  walk(doc);
+  return out;
+}
 const LABEL_SYNTAX = [/^\s*\(([^()\s]+)\)=\s*$/gm, /^\s*:(?:label|name):\s*"?([^"\s]+)"?\s*$/gm, /\$\$\s*\(([^()\s]+)\)\s*$/gm, /\\label\{([^{}]+)\}/g, /^\[\^([^\]\s]+)\]:/gm];
 
 /** A label as the key writes it: the normalisation of `label` above. */
@@ -301,7 +318,7 @@ export function labelsIn(text) {
   const out = new Set();
   const add = (l) => { if (labelOf(l)) out.add(l); };
   for (const re of LABEL_SYNTAX) for (const m of String(text).matchAll(re)) add(m[1]);
-  for (const b of String(text).matchAll(OPTION_BLOCK)) for (const m of b[1].matchAll(OPTION_LABEL)) add(m[1] ?? m[2] ?? m[3]);
+  for (const b of String(text).matchAll(OPTION_BLOCK)) for (const l of optionLabels(b[1])) add(l);
   return out;
 }
 
