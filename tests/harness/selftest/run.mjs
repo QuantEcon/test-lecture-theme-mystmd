@@ -502,6 +502,10 @@ async function unitChecks() {
   eq("writer: a value its column does not take is written empty and named; an odd tag is a tag",
     { rows: clean.rows.map((x) => [x.overflow, x.text, x.font_size, x.line_height]), problems: clean.problems.map((x) => [x.n, /overflow|font_size|line_height/.exec(x.why)?.[0]]) },
     { rows: [["", "x-odd.tag_1", 16, ""], [0, "", "", ""], [0, "", "", ""]], problems: [[1, "overflow"], [2, "font_size"], [3, "line_height"]] });
+  const crops = sanitiseMetricRows([{ ...row, n: 4, overflow: 0, crop: "f/p-desktop-light-4.png", sha256: "" }, { ...row, n: 5, overflow: 0, crop: "../x.png", sha256: "a".repeat(64) }, { ...row, n: 6, overflow: 0, crop: "f/p-desktop-light-6.png", sha256: "b".repeat(64) }]);
+  eq("writer: a crop and its SHA-256 both or neither, and only a path the rule takes",
+    { rows: crops.rows.map((x) => [x.crop, x.sha256.slice(0, 1)]), problems: crops.problems.map((x) => [x.n, /crop, sha256 taken in part/.test(x.why)]) },
+    { rows: [["", ""], ["", ""], ["f/p-desktop-light-6.png", "b"]], problems: [[4, true], [5, true]] });
   // the measures, on a page of their own
   const browser = await chromium.launch(process.env.HARNESS_CHROMIUM ? { executablePath: process.env.HARNESS_CHROMIUM } : {});
   try {
@@ -616,13 +620,16 @@ async function cropUnits(browser, eq) {
       { files: ["tall/u-desktop-light-1.png", "first/u-desktop-light-1.png", "fold/u-desktop-light-1.png"],
         rows: ["tall tall/u-desktop-light-1.png", "first first/u-desktop-light-1.png", "vol ", "second first/u-desktop-light-1.png", "fold fold/u-desktop-light-1.png", "Bad_Id "],
         excluded: ["vol volatile: Wall time:"], faults: ["Bad_Id true"] });
-    const tall = await readFile(join(dir, "tall/u-desktop-light-1.png"));
+    // a crop not where it should be is a mismatch, never a crash
+    const decoded = async (f) => { try { return decodePng(await readFile(join(dir, f))); } catch { return null; } };
+    const tall = await readFile(join(dir, "tall/u-desktop-light-1.png")).catch(() => null), tallPng = await decoded("tall/u-desktop-light-1.png");
     const control = await page.locator(".u-tall").screenshot(CROP_SHOT);
     eq("crops: the tall surface's crop is its box, with no pixel of the fixed header, which a shot without the style shows",
-      { size: pngSize(tall), header: headerPixels(decodePng(tall)), control: headerPixels(decodePng(control)) > 0, sha: plan[0].row.sha256 === createHash("sha256").update(tall).digest("hex") },
+      { size: tall && pngSize(tall), header: tallPng && headerPixels(tallPng), control: headerPixels(decodePng(control)) > 0, sha: !!tall && plan[0].row.sha256 === createHash("sha256").update(tall).digest("hex") },
       { size: { width: 300, height: 1500 }, header: 0, control: true, sha: true });
     const greens = (png) => { let n = 0; for (let i = 0; i < png.data.length; i += png.channels) if (png.data[i] <= 4 && png.data[i + 1] >= 251 && png.data[i + 2] <= 4) n++; return n; };
-    eq("crops: a sticky element inside the content stays in the crop of the surface it is in", greens(decodePng(await readFile(join(dir, "first/u-desktop-light-1.png")))) > 0, true);
+    const shared = await decoded("first/u-desktop-light-1.png");
+    eq("crops: a sticky element inside the content stays in the crop of the surface it is in", !!shared && greens(shared) > 0, true);
     eq("crops: the marks are gone after the shots", await page.evaluate(() => document.querySelectorAll("[data-harness-hide]").length), 0);
     const info = await cropReading(page, { plan: plan.map((p) => ({ ...p, row: { ...p.row, crop: "", sha256: "" } })), where, content: "#u-crop-root", dir: join(work, "info"), buildInfo: true });
     eq("crops: none on the build_info page, every row left out", { files: info.files.length, excluded: info.excluded.length, why: [...new Set(info.excluded.map((x) => x.why))] }, { files: 0, excluded: plan.length, why: ["build_info"] });
@@ -668,7 +675,7 @@ const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; del
 // file where solution's directory goes (a crop that cannot be written), the cell whose output fills it taken out of
 // the page as the shots begin (two shots that fail), and solution-dropdown's id written as no path's (refused): exit 0,
 // the "Crop problems" warning, each problem in provenance.json, and the other crops written. By the owner's ruling for
-// the metrics ("Warn, don't fail"), applied to the crops.
+// the metrics ("Warn, don't fail"), applied to the crops. And a file where crops/ goes: two crop problems, no crop.
 const CROP_PAGES = "long_cells,build_info";
 const REMOVED_CELL = theme.side === "sphinx" ? "div.cell.tag_remove-input" : "#selftest-cell-out";
 async function cropCheck(goodDir, base) {
@@ -725,6 +732,16 @@ new MutationObserver(() => { if (document.querySelector("[data-harness-hide]")) 
       || rows3.filter((x) => x.page === "long_cells" && x.family === "code-cell" && x.n === "1" && x.crop).length !== 6)
       problems.push(`expected exit 0, the "Crop problems" warning, and six problems of each kind (twelve shots), the tall cell still cropped, got ${JSON.stringify({ exit: r3.status, kinds, count: c3?.fault_count, warning: /::warning title=Crop problems::[^%]*/.exec(r3.stdout)?.[0] ?? null, others: f3.filter((f) => !/refused|could not be written|the shot failed/.test(f.why)).map((f) => f.why).slice(0, 3) })}`);
     problems.push(...await cropProblems(rows3, join(out3, "crops")));
+    // and a file where crops/ goes: it cannot be cleared nor made, so no crop is taken, two crop problems, exit 0
+    const out4 = join(work, "out4");
+    await mkdir(out4, { recursive: true });
+    await writeFile(join(out4, "crops"), "a file where crops/ goes");
+    const r4 = runMjs(["--dir", goodDir, "--base-path", base, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
+      "--only", "header-title", "--pages", "build_info", "--quiet", "--out", out4], quietEnv({ GITHUB_ACTIONS: "true" }));
+    const c4 = (await provenanceOf(out4))?.metrics?.crops, f4 = (c4?.faults ?? []).map((f) => f.why);
+    const rows4 = await rowsOf(join(out4, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv with no crops/") ?? [];
+    if (r4.status !== 0 || !r4.stdout.includes("::warning title=Crop problems::2 problem(s)") || c4?.files !== 0 || f4.length !== 2 || !/could not be cleared/.test(f4[0]) || !/could not be made/.test(f4[1]) || !rows4.length || rows4.some((x) => x.crop))
+      problems.push(`expected a file where crops/ goes to be two crop problems (not cleared, not made), no crop taken and exit 0, got ${JSON.stringify({ exit: r4.status, files: c4?.files, faults: f4, rows: rows4.length })}`);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -1199,5 +1216,5 @@ try {
   await rm(work, { recursive: true, force: true });
 }
 if (!write) console.log(bad ? "the self-test failed: the harness does not read its fixtures as expected" : "the self-test passed");
-if (!write && !bad) annotate("notice", [`self-test passed: both fixture sites read as expected at ${BASES.join(" and ")}, their rows, their drawn counts and their metrics`]);
+if (!write && !bad) annotate("notice", [`self-test passed: both fixture sites read as expected at ${BASES.join(" and ")}, their rows, their drawn counts, their metrics and their crops`]);
 process.exit(bad ? 1 : 0);
