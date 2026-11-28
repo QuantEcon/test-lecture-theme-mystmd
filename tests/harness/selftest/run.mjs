@@ -678,8 +678,12 @@ async function fontCheck(goodDir, base) {
       if (one.fingerprint === site.fingerprint) problems.push("fonts: the site's font file's bytes moved at the same address, and the fingerprint did not");
       if (one.fingerprint === bytes.fingerprint) problems.push("fonts: the installed font file's bytes moved under the same name and version, and the fingerprint did not");
       if (!one.files.some((f) => /^fonts\/main\.woff2 sha256:[0-9a-f]{12}$/.test(f))) problems.push(`fonts: expected the main frame's font file by its path under the base, with a hash, got ${JSON.stringify(one.files)}`);
+      if (!framed.frame_files.some((f) => /fonts\/moved-frame\/ sha256:[0-9a-f]{12}$/.test(f)) || framed.frame_files.some((f) => /fonts\/moved-frame( |$)/.test(f)))
+        problems.push(`fonts: expected the frame's font whose address answers 301 listed as the answer it leads to, and the redirect not at all, got ${JSON.stringify(framed.frame_files)}`);
       if (!one.files.some((f) => /^fonts\/moved\/ sha256:[0-9a-f]{12}$/.test(f)) || one.files.some((f) => /^fonts\/moved( |$)/.test(f)))
         problems.push(`fonts: expected the font whose address answers 301 listed as the answer it leads to, with a hash, and the redirect not at all, got ${JSON.stringify(one.files)}`);
+      if (one.frame_files.filter((f) => f.includes("frame-a.woff2")).length !== 1 || !one.frame_files.some((f) => /frame-a\.woff2 sha256:[0-9a-f]{12}$/.test(f)))
+        problems.push(`fonts: expected the frame's font listed once, by its hash once its bytes came, got ${JSON.stringify(one.frame_files)}`);
       if (!one.frame_files.some((f) => f.includes("frame-a.woff2")) || !framed.frame_files.some((f) => f.includes("frame-b.woff2"))) problems.push(`fonts: expected the frame's font files listed apart, got ${JSON.stringify(one.frame_files)} and ${JSON.stringify(framed.frame_files)}`);
     }
   } finally {
@@ -696,7 +700,7 @@ async function fontCheck(goodDir, base) {
 // problem), three through a 302, a 307 and a 308 to a real font (the answer they lead to hashed, no problem), and one
 // whose bytes are held back, used once the page has settled so its fonts.ready never waits for it (not read within
 // the wait, which HARNESS_FONT_WAIT shortens to 1.5 s here: a fonts problem); and a frame whose font's answer breaks
-// (no problem). On intro, only a frame whose font's bytes are held back: listed by its address, no problem, and not
+// and another never answered (no problem). On intro, only a frame whose font's bytes are held back: listed by its address, no problem, and not
 // waited for in the main frame's wait. A frame's fonts never enter the fingerprint.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
 function serveBreaking(dir, base, refused) {
@@ -756,7 +760,7 @@ async function brokenFontCheck(goodDir, base) {
     const refused = await new Promise((resolve) => { const t = createServer(); t.listen(0, "127.0.0.1", () => { const { port } = t.address(); t.close(() => resolve(port)); }); });
     const late = (font, where) => `<script>/* used once the harness's settling has begun (its stable-DOM poll), so the page's fonts.ready never waits for it */
 (function wait() { if (${where}.__harnessSig === undefined) return setTimeout(wait, 50); const s = document.createElement("style"); s.textContent = "@font-face{font-family:SelftestHeld;src:url(${base}fonts/${font}.woff2)}"; document.head.append(s); const p = document.createElement("p"); p.style.fontFamily = "SelftestHeld"; p.textContent = "text in a font whose bytes are held back"; document.body.append(p); })();</script>`;
-    await writeFile(join(dir, "frame-broken.html"), `<!doctype html><html><head><meta charset="utf-8"><style>@font-face{font-family:SelftestFrameBroken;src:url(${base}fonts/broken-frame.woff2)}</style></head><body><p style="font-family:SelftestFrameBroken">a frame's text</p></body></html>`);
+    await writeFile(join(dir, "frame-broken.html"), `<!doctype html><html><head><meta charset="utf-8"><style>@font-face{font-family:SelftestFrameBroken;src:url(${base}fonts/broken-frame.woff2)}@font-face{font-family:SelftestFrameRefused;src:url(${base}fonts/refused.woff2)}</style></head><body><p style="font-family:SelftestFrameBroken">a frame's text</p><p style="font-family:SelftestFrameRefused">and a font it never gets</p></body></html>`);
     await writeFile(join(dir, "frame-held.html"), `<!doctype html><html><head><meta charset="utf-8"></head><body><p>a frame's text</p>${late("held-frame", "parent")}</body></html>`);
     const faces = ["broken", "refused", "r302", "r307", "r308"].map((f) => `@font-face{font-family:Selftest-${f};src:url(${base}fonts/${f}.woff2)}`).join("");
     const uses = ["broken", "refused", "r302", "r307", "r308"].map((f) => `<p style="font-family:Selftest-${f}">text in the font ${f}</p>`).join("");
