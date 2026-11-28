@@ -288,9 +288,9 @@ export function labelSites(labels, idsOf = (l) => [l], stacks = Object.values(LA
 // The labels an author writes in a MyST page: a target `(label)=`, a directive's `:label:` or `:name:`, an equation's
 // `$$ … $$ (label)`, a `\label{…}` in TeX, and a footnote's definition `[^label]:`; and, in a directive's options written
 // as YAML (a `---` block straight after its opening line), a `label:` or `name:` at any depth (a code cell's
-// `mystnb.figure.name`). A page's front matter is no directive's: its kernelspec `name:` is no label.
+// `mystnb.figure.name`), quoted or bare, a bare value starting with `#` being YAML's comment, not a label. A page's front matter is no directive's: its kernelspec `name:` is no label.
 const OPTION_BLOCK = /^[ \t]*(?:`{3,}|:{3,}|~{3,})\{[^}\n]+\}[^\n]*\n[ \t]*---[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*---[ \t]*\r?$/gm;
-const OPTION_LABEL = /^[ \t]*(?:label|name):[ \t]*["']?([^"'\s]+)["']?(?:[ \t]+#.*)?[ \t]*\r?$/gm;
+const OPTION_LABEL = /^[ \t]*(?:label|name):[ \t]*(?:"([^"\s]+)"|'([^'\s]+)'|([^"'\s#][^"'\s]*))(?:[ \t]+#.*)?[ \t]*\r?$/gm;
 const LABEL_SYNTAX = [/^\s*\(([^()\s]+)\)=\s*$/gm, /^\s*:(?:label|name):\s*"?([^"\s]+)"?\s*$/gm, /\$\$\s*\(([^()\s]+)\)\s*$/gm, /\\label\{([^{}]+)\}/g, /^\[\^([^\]\s]+)\]:/gm];
 
 /** A label as the key writes it: the normalisation of `label` above. */
@@ -301,7 +301,7 @@ export function labelsIn(text) {
   const out = new Set();
   const add = (l) => { if (labelOf(l)) out.add(l); };
   for (const re of LABEL_SYNTAX) for (const m of String(text).matchAll(re)) add(m[1]);
-  for (const b of String(text).matchAll(OPTION_BLOCK)) for (const m of b[1].matchAll(OPTION_LABEL)) add(m[1]);
+  for (const b of String(text).matchAll(OPTION_BLOCK)) for (const m of b[1].matchAll(OPTION_LABEL)) add(m[1] ?? m[2] ?? m[3]);
   return out;
 }
 

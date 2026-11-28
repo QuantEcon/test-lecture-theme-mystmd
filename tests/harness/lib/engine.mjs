@@ -15,9 +15,14 @@ import { PAGE_VIEWPORTS, VIEWPORTS, SiteFault, countDrawn, countParts, describeC
 import { bodyText, fontFile, labelSites, mathsEngines, measureDrawn, metricRow, renderedFonts } from "./visual.mjs";
 
 const HYDRATION = /hydrat|did not match|server rendered HTML|Minified React error #(418|419|421|422|423|425)/i;
-// how long a page reading waits for its font files' bytes before it reads the fonts (each is a response the page had);
-// HARNESS_FONT_WAIT (ms) shortens it, for the self-test's font held past the limit
-const FONT_WAIT = Number(process.env.HARNESS_FONT_WAIT) > 0 ? Number(process.env.HARNESS_FONT_WAIT) : 15_000;
+// how long a page reading waits for its main frame's font requests before it reads the fonts: 15 s, or what
+// HARNESS_FONT_WAIT sets (ms), where it is a finite number of more than 0 and at most 600000 (the self-test sets 1.5 s
+// and 3 s); anything else, Infinity or a value a timer cannot hold, falls back to 15 s
+export function fontWait(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? ms : 15_000;
+}
+const FONT_WAIT = fontWait(process.env.HARNESS_FONT_WAIT);
 
 function watch(page) {
   const log = { console: [], pageErrors: [], failed: [] };
@@ -162,13 +167,19 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     if (run.metrics) {
       page.on("request", (q) => {
         try {
+          // a new document in the main frame (load()'s retry navigates again): the font requests the document before it
+          // left pending will never settle, and are no longer this reading's
+          if (q.isNavigationRequest() && q.frame() === page.mainFrame()) {
+            for (const [r, x] of requested) if (x.main) { x.resolve(); requested.delete(r); }
+            return;
+          }
           if (q.resourceType() !== "font") return;
           const main = q.frame() === page.mainFrame();
           if (!main) frameFonts.add(fontFile(q.url(), site));
-          (main ? fontBodies : frameBodies).push(new Promise((resolve) => requested.set(q, resolve)));
+          (main ? fontBodies : frameBodies).push(new Promise((resolve) => requested.set(q, { resolve, main, name: fontFile(q.url(), site) })));
         } catch {}
       });
-      const settled = (q) => { requested.get(q)?.(); requested.delete(q); };
+      const settled = (q) => { requested.get(q)?.resolve(); requested.delete(q); };
       page.on("requestfinished", settled);
       page.on("requestfailed", settled);
     }
@@ -272,9 +283,20 @@ async function pageTask(browser, run, stem, viewport, scheme) {
         clearTimeout(timer);
         return done;
       };
-      if (!await within(fontBodies, FONT_WAIT)) font(`the font files' bytes were not all read in ${FONT_WAIT / 1000} s, so the fingerprint may lack some`);
-      // the answers whose bytes came in the meantime
-      await within(fontBodies, 1_000);
+      // the main frame's font requests, and their answers' bytes, waited for against one deadline, again while more
+      // come in (with a moment, after each round, for a request the last answer led to: a font asked for when another
+      // loaded); each request still pending at the deadline is a fonts problem, named
+      const deadline = Date.now() + FONT_WAIT;
+      const left = () => Math.max(0, deadline - Date.now());
+      let all = true;
+      for (let seen = -1; seen < fontBodies.length;) {
+        seen = fontBodies.length;
+        if (!await within(fontBodies.slice(), left())) { all = false; break; }
+        await new Promise((r) => setTimeout(r, Math.min(250, left())));
+      }
+      const late = [...requested.values()].filter((x) => x.main).map((x) => x.name);
+      for (const name of late) font(`the font ${name} was not read in ${FONT_WAIT / 1000} s, so the fingerprint lacks it`);
+      if (!all && !late.length) font(`the font files' bytes were not all read in ${FONT_WAIT / 1000} s, so the fingerprint may lack some`);
       // a frame's fonts, for the listing alone: waited for a little, never a problem
       await within(frameBodies, 2_000);
       for (const why of fontFaults) font(why);

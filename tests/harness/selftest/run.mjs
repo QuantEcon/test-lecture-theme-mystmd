@@ -69,6 +69,7 @@ import YAML from "yaml";
 import { serve } from "../lib/server.mjs";
 import { oneLine } from "../lib/util.mjs";
 import { readDrawn, readTable } from "../lib/table.mjs";
+import { fontWait } from "../lib/engine.mjs";
 import { bodyText, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
 import theme from "../theme.mjs";
 
@@ -325,6 +326,10 @@ async function unitChecks() {
   const V = labelSites(["1st-order", "equation-st-order"], theme.labelIds);
   // a # inside a YAML value is the value's (a comment starts only after whitespace): `fig#1`, whose Sphinx id is
   // `fig-1`, as `(fig-1)=`'s is, so neither keys
+  eq("labels: a YAML value: a bare one starting with # is a comment, a quoted one is a label, and a # inside a bare one is the label's",
+    [...labelsIn(":::{figure} a.png\n---\nname: #x\n---\n:::\n:::{figure} b.png\n---\nname: \"#y\"\n---\n:::\n:::{figure} c.png\n---\nname: fig#1\n---\n:::\n")].sort(), ["#y", "fig#1"]);
+  eq("fonts: HARNESS_FONT_WAIT sets the wait only to a finite number of ms in (0, 600000]", ["Infinity", String(2 ** 31), "1500", "0", "abc", undefined, "600000", "600001"].map(fontWait),
+    [15000, 15000, 1500, 15000, 15000, 15000, 600000, 15000]);
   const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
   eq("labels: a YAML value with a # in it is read whole, and the label it shares an id with keys on neither stack", [...W.keys()], []);
   eq("labels: a display label with a leading digit takes no other label's id", [...new Set(V.values())].sort(), ["1st-order", "equation-st-order"]);
@@ -704,6 +709,7 @@ async function fontCheck(goodDir, base) {
 // waited for in the main frame's wait. A frame's fonts never enter the fingerprint.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
 function serveBreaking(dir, base, refused) {
+  let firstHeld = 0;
   const server = createServer(async (req, res) => {
     let path;
     try { path = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { res.writeHead(400).end(); return; }
@@ -716,13 +722,23 @@ function serveBreaking(dir, base, refused) {
       setTimeout(() => res.socket?.destroy(), 50);
       return;
     }
-    if (/^fonts\/held(-frame)?\.woff2$/.test(rel)) {
-      // the headers and 2 KB (past what Chrome reads before it reports an answer), and the rest held back until the
-      // reading's browser goes
+    if (/^fonts\/(held(-frame)?|late-b)\.woff2$/.test(rel) || (rel === "fonts/first-held.woff2" && !firstHeld++)) {
+      // the headers and 2 KB, and the rest held back until the reading's browser goes: Chrome reports a font's answer
+      // only with its last byte, so all the harness sees is the request (first-held: only the first time it is asked)
       res.writeHead(200, { "Content-Type": "font/woff2", "Content-Length": "65536", "Cache-Control": "no-store" });
       res.write(Buffer.alloc(2048, 120));
       return;
     }
+    const after = { "fonts/late-a.woff2": 1500, "fonts/finish.woff2": 1000, "fonts/late-c.woff2": 1500, "fonts/late-d.woff2": 500 }[rel];
+    if (after) {
+      // the whole font, after a while: late-a and late-c 1.5 s (late-b and late-d are asked for when they end), finish
+      // 1 s, late-d 0.5 s
+      res.writeHead(200, { "Content-Type": "font/woff2", "Content-Length": "20", "Cache-Control": "no-store" });
+      setTimeout(() => res.end(`not a font: ${rel.slice(6, 12).padEnd(8)}`), after);
+      return;
+    }
+    if (rel === "fonts/reset.woff2") { req.socket.destroy(); return; }
+    if (rel === "poll") return; // a long-poll: never answered
     const hop = /^fonts\/r(30[278])\.woff2$/.exec(rel);
     if (hop) { res.writeHead(Number(hop[1]), { Location: `${base}fonts/real.woff2`, "Cache-Control": "no-store" }).end(); return; }
     if (rel === "fonts/refused.woff2") { res.writeHead(302, { Location: `http://127.0.0.1:${refused}/refused.woff2`, "Cache-Control": "no-store" }).end(); return; }
@@ -761,15 +777,31 @@ async function brokenFontCheck(goodDir, base) {
     const late = (font, where) => `<script>/* used once the harness's settling has begun (its stable-DOM poll), so the page's fonts.ready never waits for it */
 (function wait() { if (${where}.__harnessSig === undefined) return setTimeout(wait, 50); const s = document.createElement("style"); s.textContent = "@font-face{font-family:SelftestHeld;src:url(${base}fonts/${font}.woff2)}"; document.head.append(s); const p = document.createElement("p"); p.style.fontFamily = "SelftestHeld"; p.textContent = "text in a font whose bytes are held back"; document.body.append(p); })();</script>`;
     await writeFile(join(dir, "frame-broken.html"), `<!doctype html><html><head><meta charset="utf-8"><style>@font-face{font-family:SelftestFrameBroken;src:url(${base}fonts/broken-frame.woff2)}@font-face{font-family:SelftestFrameRefused;src:url(${base}fonts/refused.woff2)}</style></head><body><p style="font-family:SelftestFrameBroken">a frame's text</p><p style="font-family:SelftestFrameRefused">and a font it never gets</p></body></html>`);
+    const mathFile = join(dir, theme.pagePath("math").endsWith("/") ? join(theme.pagePath("math"), "index.html") : theme.pagePath("math"));
+    await writeFile(mathFile, (await readFile(mathFile, "utf8")).replace(main, `<style>@font-face{font-family:SelftestFirstHeld;src:url(${base}fonts/first-held.woff2)}</style><p style="font-family:SelftestFirstHeld">text in a font held on its first request</p>${main}`));
     await writeFile(join(dir, "frame-held.html"), `<!doctype html><html><head><meta charset="utf-8"></head><body><p>a frame's text</p>${late("held-frame", "parent")}</body></html>`);
     const faces = ["broken", "refused", "r302", "r307", "r308"].map((f) => `@font-face{font-family:Selftest-${f};src:url(${base}fonts/${f}.woff2)}`).join("");
     const uses = ["broken", "refused", "r302", "r307", "r308"].map((f) => `<p style="font-family:Selftest-${f}">text in the font ${f}</p>`).join("");
-    await writeFile(file, (await readFile(file, "utf8")).replace(main, `<style>${faces}</style>${uses}<iframe src="${base}frame-broken.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${late("held", "window")}\n</body>`));
-    await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe>${main}`));
+    // from when the harness starts measuring (the body text's reading marks it): late-a, whose end asks for late-b, which
+    // is then asked for while the harness waits; and finish, whose bytes come while it waits
+    const measuring = `<script>(function wait() { if (window.__harnessText === undefined) return setTimeout(wait, 20);
+  const a = new FontFace("SelftestLateA", "url(${base}fonts/late-a.woff2)"); document.fonts.add(a);
+  a.load().catch(() => {}).finally(() => { const b = new FontFace("SelftestLateB", "url(${base}fonts/late-b.woff2)"); document.fonts.add(b); b.load().catch(() => {}); });
+  const f = new FontFace("SelftestFinish", "url(${base}fonts/finish.woff2)"); document.fonts.add(f); f.load().catch(() => {}); })();</script>`;
+    await writeFile(file, (await readFile(file, "utf8")).replace(main, `<style>${faces}</style>${uses}<iframe src="${base}frame-broken.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${late("held", "window")}\n${measuring}\n</body>`));
+    // intro: a frame's font held back; a font whose connection fails, with nothing held; and, once the page has settled,
+    // a request that is no font and is never answered
+    // and, from when the harness starts measuring, late-c, whose end asks for late-d, which comes within the wait: both
+    // waited for (the wait goes on while requests come in) and hashed, with nothing held here to keep the wait going
+    const poll = `<script>(function wait() { if (window.__harnessSig === undefined) return setTimeout(wait, 50); fetch("${base}poll").catch(() => {}); })();
+(function wait() { if (window.__harnessText === undefined) return setTimeout(wait, 20);
+  const c = new FontFace("SelftestLateC", "url(${base}fonts/late-c.woff2)"); document.fonts.add(c);
+  c.load().catch(() => {}).finally(() => { const d = new FontFace("SelftestLateD", "url(${base}fonts/late-d.woff2)"); document.fonts.add(d); d.load().catch(() => {}); }); })();</script>`;
+    await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<style>@font-face{font-family:SelftestReset;src:url(${base}fonts/reset.woff2)}</style><p style="font-family:SelftestReset">text in a font whose connection fails</p><iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${poll}\n</body>`));
     server = await serveBreaking(dir, base, refused);
     const out = join(work, "out");
     const r = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
-      "--only", "header-title", "--pages", `${DRAWN_PAGE},intro`, "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", HARNESS_FONT_WAIT: "1500" }));
+      "--only", "header-title", "--pages", `${DRAWN_PAGE},intro`, "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", HARNESS_FONT_WAIT: "3000" }));
     if (r.status !== 0) problems.push(`expected exit 0, got ${r.status} (${lastLine(r)})`);
     if (!r.stdout.includes("::warning title=Style metrics problems::")) problems.push("expected the \"Style metrics problems\" warning on stdout, and found none");
     const prov = await provenanceOf(out);
@@ -779,20 +811,33 @@ async function brokenFontCheck(goodDir, base) {
     const want = {
       broken: on(DRAWN_PAGE, /the font fonts\/broken\.woff2 is listed by its address, not its bytes/),
       refused: on(DRAWN_PAGE, new RegExp(`the font http://127\\.0\\.0\\.1:${refused}/refused\\.woff2 was requested and never answered`)),
-      held: on(DRAWN_PAGE, /not all read in 1\.5 s/),
+      held: on(DRAWN_PAGE, /the font fonts\/held\.woff2 was not read in 3 s/),
+      lateB: on(DRAWN_PAGE, /the font fonts\/late-b\.woff2 was not read in 3 s/),
+      reset: on("intro", /the font fonts\/reset\.woff2 was requested and never answered/),
     };
-    if (want.broken !== 6 || want.refused !== 6 || want.held !== 6 || fonts.length !== 18)
-      problems.push(`expected on ${DRAWN_PAGE}, in each reading, the font whose answer breaks, the one never answered and the one held past the wait as fonts problems, and nothing else (no hop, no frame's font, nothing on intro), got ${JSON.stringify({ want, others: fonts.filter((x) => !/broken\.woff2|refused\.woff2|not all read/.test(x.why) || x.page !== DRAWN_PAGE).map((x) => `${x.page}: ${x.why}`).slice(0, 4) }).slice(0, 400)}`);
+    if (Object.values(want).some((n) => n !== 6) || fonts.length !== 30)
+      problems.push(`expected, in each reading, on ${DRAWN_PAGE} the font whose answer breaks, the one never answered and the two still on their way at the wait's end (one asked for while the harness waited), and on intro the one whose connection fails, as fonts problems, and nothing else (no hop, no frame's font, no font that came in time, no "not all read", nothing for intro's long-poll), got ${JSON.stringify({ want, others: fonts.filter((x) => !/broken\.woff2|refused\.woff2|held\.woff2|late-b\.woff2|reset\.woff2/.test(x.why)).map((x) => `${x.page}: ${x.why}`).slice(0, 4) }).slice(0, 500)}`);
     const f = prov?.environment?.fonts;
-    if (!f?.files?.includes("fonts/broken.woff2") || !f?.files?.some((x) => /^fonts\/real\.woff2 sha256:[0-9a-f]{12}$/.test(x)) || f?.files?.some((x) => /^fonts\/r30[278]/.test(x)))
-      problems.push(`expected the font whose answer breaks listed by its address, and the 302, 307 and 308 as the font they lead to, with its hash, got ${JSON.stringify(f?.files).slice(0, 300)}`);
-    if (!f?.frame_files?.some((x) => x.endsWith("fonts/broken-frame.woff2")) || !f?.frame_files?.some((x) => x.endsWith("fonts/held-frame.woff2")))
-      problems.push(`expected the frames' fonts listed apart, the held one by its address, got ${JSON.stringify(f?.frame_files).slice(0, 300)}`);
+    if (!f?.files?.includes("fonts/broken.woff2") || !f?.files?.some((x) => /^fonts\/real\.woff2 sha256:[0-9a-f]{12}$/.test(x)) || f?.files?.some((x) => /^fonts\/r30[278]/.test(x))
+      || ["late-a", "finish", "late-c", "late-d"].some((n) => !f?.files?.some((x) => new RegExp(`^fonts/${n}\\.woff2 sha256:[0-9a-f]{12}$`).test(x))) || f?.files?.some((x) => /held|late-b|reset/.test(x)))
+      problems.push(`expected the font whose answer breaks listed by its address, the 302, 307 and 308 as the font they lead to, and the fonts that came while the harness waited with their hash, and none still on its way or never answered, got ${JSON.stringify(f?.files).slice(0, 400)}`);
+    const frames = ["fonts/broken-frame.woff2", "fonts/held-frame.woff2", `http://127.0.0.1:${refused}/refused.woff2`];
+    if (JSON.stringify(f?.frame_files) !== JSON.stringify(frames))
+      problems.push(`expected the frames' fonts listed apart, exactly: the one whose answer breaks and the one held by their address, and the one never answered by where it was sent, got ${JSON.stringify(f?.frame_files).slice(0, 300)}`);
+    // load()'s retry: math's font is held on its first request, so the reading that asks first loads the page again, and
+    // the font the first document left pending is no longer that reading's: no fonts problem, and the font hashed
+    const out2 = join(work, "out-retry");
+    const r2 = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
+      "--only", "header-title", "--pages", "math", "--quiet", "--out", out2], quietEnv({ HARNESS_FONT_WAIT: "3000" }));
+    const prov2 = await provenanceOf(out2);
+    const fonts2 = (prov2?.metrics?.faults ?? []).filter((x) => x.kind === "fonts");
+    if (r2.status !== 0 || fonts2.length || !prov2?.environment?.fonts?.files?.some((x) => /^fonts\/first-held\.woff2 sha256:[0-9a-f]{12}$/.test(x)))
+      problems.push(`expected the reading whose first load timed out on a held font to load again with no fonts problem and the font hashed, got ${JSON.stringify({ exit: r2.status, faults: fonts2.map((x) => x.why), files: prov2?.environment?.fonts?.files }).slice(0, 400)}`);
   } finally {
     await server?.close();
     await rm(work, { recursive: true, force: true });
   }
-  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is held past the wait are fonts problems; a 302, 307 or 308 and a frame's fonts are none${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is still on its way at the wait's end are fonts problems, named; a 302, 307 or 308, a font that came while the harness waited, a frame's fonts, a long-poll and a font left behind by a page loaded again are none${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
 }
