@@ -39,6 +39,8 @@ jobs:
     # between passes (QuantEcon/project-theme-parity#80, decision 5); provenance.json records the image each run had,
     # and the fonts the measured text rendered with, since font packages can still move within one label
     runs-on: ubuntu-26.04
+    # the crops stop at the run's crop budget, 15 minutes from its start (run.mjs, HARNESS_CROP_BUDGET), and skip a
+    # reading whose web fonts are still loading, so a run finishes, uploads and deploys well inside this limit
     timeout-minutes: 45
     permissions:
       contents: read

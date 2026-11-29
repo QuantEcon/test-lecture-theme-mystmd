@@ -297,16 +297,18 @@ export function labelSites(labels, idsOf = (l) => [l], stacks = Object.values(LA
 // The labels an author writes in a MyST page: a target `(label)=`, a directive's `:label:` or `:name:`, an equation's
 // `$$ … $$ (label)`, a `\label{…}` in TeX, and a footnote's definition `[^label]:`; and, in a directive's options written
 // as YAML (a `---` block straight after its opening line), a `label:` or `name:` at any depth (a code cell's
-// `mystnb.figure.name`) whose value is a string, read as YAML reads it (a library, not a pattern: quoted or bare, a
+// `mystnb.figure.name`) whose value is a scalar, read as YAML reads it (a library, not a pattern: quoted or bare, a
 // block scalar, a comment after the value or a bare `#` being none, `name:fig` no key at all, `label: [a]` a list and
-// no label; a block that is not YAML gives none, as MyST then takes no options from it). A page's front matter is no
-// directive's: its kernelspec `name:` is no label.
+// no label; a block that is not YAML gives none, as MyST then takes no options from it), and as written: YAML's
+// failsafe schema keeps every scalar a string, so `name: 2023` is the label 2023 and `label: 1.50` is 1.50, as the
+// pattern before it read them. A key written twice takes its last value. A page's front matter is no directive's: its
+// kernelspec `name:` is no label.
 const OPTION_BLOCK = /^[ \t]*(?:`{3,}|:{3,}|~{3,})\{[^}\n]+\}[^\n]*\n[ \t]*---[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*---[ \t]*\r?$/gm;
 const OPTION_KEYS = new Set(["label", "name"]);
-/** The labels in one directive's YAML options: every `label:` or `name:` at any depth whose value is a string. */
+/** The labels in one directive's YAML options: every `label:` or `name:` at any depth whose value is a scalar, as written. */
 export function optionLabels(block) {
   let doc;
-  try { doc = YAML.parse(String(block), { uniqueKeys: false }); } catch { return []; }
+  try { doc = YAML.parse(String(block), { uniqueKeys: false, schema: "failsafe" }); } catch { return []; }
   const out = [];
   const walk = (v) => {
     if (Array.isArray(v)) { for (const x of v) walk(x); return; }
@@ -481,17 +483,34 @@ export function fingerprint(rendered, files, installed = []) {
  */
 export const VOLATILE = ["Wall time:", "CPU times:", "Run Time (s)"];
 
-/** How each shot is taken: Playwright's element screenshot with these options, and CROP_STYLE while it is taken. */
+/** How each shot is taken: Playwright's screenshot with these options, and CROP_STYLE while it is taken. */
 export const CROP_SHOT = { animations: "disabled", caret: "hide", scale: "css" };
 const CROP_HIDE = "data-harness-hide";
 /**
- * While each shot is taken: every fixed or sticky element outside the content (marked CROP_HIDE before the shots),
- * and everything inside it, hidden, its box kept, so a top bar or a sticky outline never lands across a crop.
+ * While each shot is taken: the chrome, marked CROP_HIDE, and everything inside it, hidden, its box kept. The chrome is
+ * every fixed element that does not hold the surface being shot, wherever it is (a top bar outside the content, an
+ * outline or a "↑ Top" bar a theme draws inside it), and every sticky element outside the content that does not hold
+ * it; a sticky element inside the content stays, as part of what it sits in. Every fixed element, and every sticky one
+ * outside the content, is marked before the reading's shots, and the marks on a surface's own ancestors are lifted
+ * while it is shot.
  */
 export const CROP_STYLE = `[${CROP_HIDE}], [${CROP_HIDE}] * { visibility: hidden !important; }`;
-// a shot's limit, and a reading's: a shot that hangs is a crop problem, and a reading never outruns its share of the job
+// The shots' limits. Playwright waits for the page's fonts before every shot, so a web font still loading 1.5 s after
+// the reading's fonts wait skips the reading's crops (else each shot would wait out its 15 s); a shot that times out
+// stops the reading's; a reading's crops stop at 300 s; and the run's at its deadline (cropBudget). So a run always
+// finishes, uploads and deploys well inside the job's 45 minutes.
 const SHOT_TIMEOUT = 15_000;
+const FONTS_GRACE = 1_500;
 const READING_BUDGET = 300_000;
+
+/**
+ * The run's crop budget, in ms, from its start: 900000 (15 minutes), or what HARNESS_CROP_BUDGET sets, where it is a
+ * finite number of more than 0 and at most 3600000; anything else falls back to 15 minutes. Past it, no crop is taken.
+ */
+export function cropBudget(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 && ms <= 3_600_000 ? ms : 900_000;
+}
 
 /** The family ids a crop's path may take: anything else is refused, with no crop. And the page stems. */
 export const CROP_FAMILY = /^[a-z0-9-]+$/;
@@ -523,20 +542,27 @@ export async function clearCrops(dir) {
   if (!(await readdir(dir)).length) await rmdir(dir).catch(() => {});
 }
 
-// Mark every fixed or sticky element outside the content root (nor holding it), for CROP_STYLE; or unmark them.
+// Mark the chrome for CROP_STYLE: every fixed element, and every sticky element not inside the content root; or unmark
+// it. LIFT takes the marks off a surface's own ancestors for its shot (returning how many), and RESTORE puts them back.
 const MARK_CHROME = ({ content, attr }) => {
   let root = null;
   try { root = document.querySelector(content); } catch {}
   let n = 0;
   for (const x of document.body?.querySelectorAll("*") ?? []) {
     const pos = getComputedStyle(x).position;
-    if ((pos !== "fixed" && pos !== "sticky") || (root && (root.contains(x) || x.contains(root)))) continue;
+    if (pos !== "fixed" && (pos !== "sticky" || (root && root.contains(x)))) continue;
     x.setAttribute(attr, "");
     n++;
   }
   return n;
 };
 const UNMARK_CHROME = (attr) => { for (const x of document.querySelectorAll(`[${attr}]`)) x.removeAttribute(attr); };
+const LIFT = ({ i, attr }) => {
+  let n = 0;
+  for (let a = window.__harnessSurfaces?.els?.[i]; a; a = a.parentElement) if (a.hasAttribute(attr)) { a.removeAttribute(attr); a.setAttribute(`${attr}-lifted`, ""); n++; }
+  return n;
+};
+const RESTORE = (attr) => { for (const x of document.querySelectorAll(`[${attr}-lifted]`)) { x.removeAttribute(`${attr}-lifted`); x.setAttribute(attr, ""); } };
 // For each surface element (by its place in window.__harnessSurfaces), the first of `patterns` its visible text holds,
 // "" for none, or null where the element has left the page.
 const VOLATILE_OF = ({ els, patterns }) => els.map((i) => {
@@ -545,20 +571,52 @@ const VOLATILE_OF = ({ els, patterns }) => els.map((i) => {
   const t = e.innerText ?? "";
   return patterns.find((p) => t.includes(p)) ?? "";
 });
+// The page's web fonts: "loaded" once document.fonts.ready settles, or its status (`loading`) after `grace` ms.
+const FONTS_READY = (grace) => Promise.race([document.fonts.ready.then(() => "loaded"), new Promise((r) => setTimeout(() => r(document.fonts.status), grace))]);
+// A surface's box and the part of it a reader sees at load: the box intersected with the padding box of every ancestor
+// that clips it (overflow other than visible, in that direction, or paint containment), in the viewport's coordinates,
+// with the page's scroll offset; null where the element has left the page.
+const SHOWN = (i) => {
+  const e = window.__harnessSurfaces?.els?.[i];
+  if (!e?.isConnected) return null;
+  const b = e.getBoundingClientRect();
+  let [l, t, r, bo] = [b.left, b.top, b.right, b.bottom];
+  for (let a = e.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+    const s = getComputedStyle(a);
+    const paint = /\b(paint|strict|content)\b/.test(s.contain);
+    const cx = paint || s.overflowX !== "visible", cy = paint || s.overflowY !== "visible";
+    if (!cx && !cy) continue;
+    const q = a.getBoundingClientRect();
+    if (cx) { l = Math.max(l, q.left + a.clientLeft); r = Math.min(r, q.left + a.clientLeft + a.clientWidth); }
+    if (cy) { t = Math.max(t, q.top + a.clientTop); bo = Math.min(bo, q.top + a.clientTop + a.clientHeight); }
+  }
+  return { box: { width: b.width, height: b.height }, shown: { x: l, y: t, width: Math.max(0, r - l), height: Math.max(0, bo - t) }, scroll: { x: window.scrollX, y: window.scrollY } };
+};
+// a rectangle's enclosing integer rectangle, as Playwright takes an element's
+const enclosing = (r) => {
+  const x = Math.floor(r.x + 1e-3), y = Math.floor(r.y + 1e-3);
+  return { x, y, width: Math.ceil(r.x + r.width - 1e-3) - x, height: Math.ceil(r.y + r.height - 1e-3) - y };
+};
+const size = (r) => `${Math.round(r.width * 100) / 100}x${Math.round(r.height * 100) / 100}`;
 
 /**
  * Crop one page reading's shown surfaces (D19), after its counts, metrics and fonts. `plan` is each metrics row with
  * its surface's element (`el`, its place in window.__harnessSurfaces), in metrics.csv's order; each row that gets a
  * crop has `crop` (its path under crops/) and `sha256` set. One file per element: an element several families select
  * is shot once, under the first family in the table's order, and every family's row names that file; distinct
- * elements that only share a box each get their own. No crop for any surface of the build_info page, nor for one whose
- * visible text holds one of VOLATILE: each such row is `excluded`. A family whose id is not CROP_FAMILY's is refused:
- * its rows get no crop, and it is a crop problem. A shot that fails, or a file that cannot be written, is a crop
- * problem too (`faults`, kind `crop`): never a throw. Resolves to { files: [{ path, sha256, bytes, family, page,
- * viewport, scheme }], excluded:
- * [{ page, viewport, scheme, family, n, why }], faults, ms }.
+ * elements that only share a box each get their own. A crop is the surface's box, as Playwright's element screenshot
+ * takes it; where an ancestor clips the surface (a capped output), it is the part a reader sees at load, the box
+ * intersected with every clipping ancestor's padding box (the owner's ruling, 2026-11-29), and its file record carries
+ * `box` and `shown`; metrics.csv's width and height stay the box. No crop for any surface of the build_info page, for
+ * one whose visible text holds one of VOLATILE, nor for one its ancestors clip whole: each such row is `excluded`. A
+ * family whose id is not CROP_FAMILY's is refused: its rows get no crop, and it is a crop problem. So is a shot that
+ * fails or a file that cannot be written; a web font still loading (none of the reading's surfaces is cropped), a shot
+ * that times out (the reading's crops stop there), and a reading or a run past its budget (`deadline`, the run's) are
+ * one crop problem for the reading's surfaces not cropped (family null). Never a throw. `shotTimeout` is each shot's
+ * limit (the self-test shortens it). Resolves to { files: [{ path, sha256, bytes, family, page, viewport, scheme, box?,
+ * shown? }], excluded: [{ page, viewport, scheme, family, n, why }], faults, ms }.
  */
-export async function cropReading(page, { plan, where, content, dir, buildInfo = false }) {
+export async function cropReading(page, { plan, where, content, dir, buildInfo = false, deadline = Infinity, shotTimeout = SHOT_TIMEOUT }) {
   const started = Date.now();
   const out = { files: [], excluded: [], faults: [], ms: 0 };
   const fault = (family, n, why) => out.faults.push({ ...where, kind: "crop", family, n, why: String(why).replace(/\s+/g, " ").trim().slice(0, 300) });
@@ -580,26 +638,53 @@ export async function cropReading(page, { plan, where, content, dir, buildInfo =
   }
   if (!byEl.size) return done();
   const els = [...byEl.keys()];
+  if (Date.now() > deadline) { fault(null, null, `the run's crop budget is spent, so none of the reading's ${els.length} surface(s) is cropped`); return done(); }
+  let fonts;
+  try { fonts = await page.evaluate(FONTS_READY, FONTS_GRACE); } catch (e) { fonts = `unread: ${e.message}`; }
+  if (fonts !== "loaded") {
+    fault(null, null, `a web font was still loading ${FONTS_GRACE / 1000} s after the reading's fonts wait (document.fonts ${fonts}), and Playwright waits for the page's fonts before each shot, so none of the reading's ${els.length} surface(s) is cropped`);
+    return done();
+  }
   let volatile;
   try { volatile = await page.evaluate(VOLATILE_OF, { els, patterns: VOLATILE }); }
   catch (e) { fault(null, null, `the surfaces' visible text could not be read, so none is cropped: ${e.message}`); return done(); }
   let marked = false;
   try { await page.evaluate(MARK_CHROME, { content, attr: CROP_HIDE }); marked = true; }
-  catch (e) { fault(null, null, `the fixed and sticky elements could not be marked, so none is cropped: ${e.message}`); return done(); }
+  catch (e) { fault(null, null, `the chrome could not be marked, so none of the reading's surfaces is cropped: ${e.message}`); return done(); }
   const list = await page.evaluateHandle(() => window.__harnessSurfaces?.els ?? []).catch(() => null);
+  let stop = null, left = 0;
   try {
     for (const [i, el] of els.entries()) {
       const rows = byEl.get(el), owner = rows[0];
       if (volatile[i]) { for (const r of rows) exclude(r, `volatile: ${volatile[i]}`); continue; }
       if (volatile[i] === null) { fault(owner.family, owner.n, "the surface's element has left the page, so it is not cropped"); continue; }
-      if (Date.now() - started > READING_BUDGET) { fault(owner.family, owner.n, `no time left in the reading's ${READING_BUDGET / 1000} s for its crops, so it is not cropped`); continue; }
-      let buf, handle = null;
+      stop ??= Date.now() > deadline ? "the run's crop budget is spent" : Date.now() - started > READING_BUDGET ? `the reading's ${READING_BUDGET / 1000} s for its crops are spent` : null;
+      if (stop) { left++; continue; }
+      let buf, handle = null, clip = null, lifted = 0;
       try {
         handle = list && (await list.evaluateHandle((a, k) => a[k], el)).asElement();
         if (!handle) throw new Error("the element could not be reached");
-        buf = await handle.screenshot({ ...CROP_SHOT, style: CROP_STYLE, timeout: SHOT_TIMEOUT });
-      } catch (e) { fault(owner.family, owner.n, `the shot failed: ${String(e.message).split("\n")[0]}`); continue; }
-      finally { await handle?.dispose().catch(() => {}); }
+        lifted = await page.evaluate(LIFT, { i: el, attr: CROP_HIDE });
+        const at = await page.evaluate(SHOWN, el);
+        if (!at) throw new Error("the element is not attached to the DOM");
+        if (at.shown.width < 1 || at.shown.height < 1) { for (const r of rows) exclude(r, "clipped whole: its ancestors show none of it"); continue; }
+        if (at.box.width - at.shown.width > 1 || at.box.height - at.shown.height > 1) {
+          // clipped by an ancestor: the part a reader sees, with the page scrolled to it as an element shot is, and shot
+          // in the document's coordinates
+          await page.evaluate((y) => window.scrollBy(0, y), at.shown.y);
+          const now = await page.evaluate(SHOWN, el);
+          if (!now) throw new Error("the element is not attached to the DOM");
+          clip = { box: size(now.box), shown: size(now.shown) };
+          buf = await page.screenshot({ ...CROP_SHOT, style: CROP_STYLE, timeout: shotTimeout, fullPage: true, clip: enclosing({ x: now.shown.x + now.scroll.x, y: now.shown.y + now.scroll.y, width: now.shown.width, height: now.shown.height }) });
+        } else buf = await handle.screenshot({ ...CROP_SHOT, style: CROP_STYLE, timeout: shotTimeout });
+      } catch (e) {
+        fault(owner.family, owner.n, `the shot failed: ${String(e.message).split("\n")[0]}`);
+        if (e?.name === "TimeoutError" || /Timeout \d+ms exceeded/.test(String(e?.message))) stop = "a shot timed out";
+        continue;
+      } finally {
+        await handle?.dispose().catch(() => {});
+        if (lifted) await page.evaluate(RESTORE, CROP_HIDE).catch(() => {});
+      }
       const path = cropPath(owner.family, where, owner.n);
       let sha;
       try { sha = createHash("sha256").update(buf).digest("hex"); }
@@ -607,12 +692,13 @@ export async function cropReading(page, { plan, where, content, dir, buildInfo =
       try { await mkdir(join(dir, owner.family), { recursive: true }); await writeFile(join(dir, path), buf); }
       catch (e) { fault(owner.family, owner.n, `crops/${path} could not be written: ${e.message}`); continue; }
       for (const r of rows) Object.assign(r, { crop: path, sha256: sha });
-      out.files.push({ path, sha256: sha, bytes: buf.length, family: owner.family, page: where.page, viewport: where.viewport, scheme: where.scheme });
+      out.files.push({ path, sha256: sha, bytes: buf.length, family: owner.family, page: where.page, viewport: where.viewport, scheme: where.scheme, ...(clip ?? {}) });
     }
   } finally {
     await list?.dispose().catch(() => {});
-    if (marked) await page.evaluate(UNMARK_CHROME, CROP_HIDE).catch(() => {});
+    if (marked) await page.evaluate(RESTORE, CROP_HIDE).then(() => page.evaluate(UNMARK_CHROME, CROP_HIDE)).catch(() => {});
   }
+  if (left) fault(null, null, `${stop}, so ${left} more of the reading's surface(s) are not cropped`);
   return done();
 }
 

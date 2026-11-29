@@ -6,12 +6,14 @@
 #   code-cell           good code-cells, four cells (the first has the theme's id-less toolbar block, which the
 #                       selector leaves out, and is wider inside than its box; the fourth's block is inside its
 #                       hide-cell fold, so drawn and not shown); bad code-cells, one, on a page with no body text; good
-#                       long-cells, three: one taller than every viewport under a fixed header, one timed by %%time
-#                       (not cropped), and one with no input, whose outputs fill it; build-info, one (not cropped)
+#                       long-cells, four: one taller than every viewport under the chrome (a fixed header, a sticky bar,
+#                       a bar fixed inside the content), one timed by %%time (not cropped), one with no input, whose
+#                       outputs fill it, and one whose outputs a cap clips; build-info, one (not cropped)
 #   cell-output         good code-cells, the first cell's outputs container is empty (not counted), the second's
 #                       output is inside a closed dropdown (drawn, not shown), the third's shows no text (drawn 2,
-#                       shown 1: its metrics row is n 2); good long-cells, the timed cell's (not cropped) and the one
-#                       that fills its block (the same box, a crop of its own)
+#                       shown 1: its metrics row is n 2); good long-cells, the timed cell's (not cropped), the one
+#                       that fills its block (the same box, a crop of its own), and the capped one (a 300 px box,
+#                       cropped to the 100 px its cap shows)
 #   tag-hide-cell       good code-cells, the fourth cell's fold, keyed by the code of the block it holds
 #   solution            {select, in, text}: good typography, the text filter keeps the solution's box and drops the
 #                       exercise's, and the solution sits on a translucent background, keyed by its label; bad

@@ -13,6 +13,8 @@ article main p{font-size:18px} .qe-collapse--input .qe-collapse__body{max-height
 <!-- the crops: a header fixed at the top of the window, outside the content, in a colour no other fixture draws; it lies
      across the tall block below at any scroll, and is hidden while each shot is taken, so no crop may hold a pixel of it -->
 <div class="qe-selftest-header" style="position:fixed;top:0;left:0;right:0;height:48px;background:#ff00ff;z-index:10"></div>
+<!-- a bar sticky at the top, outside the content, in the same colour: chrome too, hidden while each shot is taken -->
+<div class="qe-selftest-sticky" style="position:sticky;top:0;height:24px;background:#ff00ff;z-index:9"></div>
 <article class="article content"><main>
 <div class="prose-qetext-light"><p>A paragraph of lecture text, long enough to measure, with <a href="../">a link</a>.</p></div><div class="qe-collapse qe-collapse--input" data-expanded="false" style="--qe-collapse-cap:5.5em">
 <div class="qe-collapse__body"><pre>x_0 = 0
@@ -64,9 +66,15 @@ x = 1</code></pre></div><div data-name="outputs-container" class="max-w-full ove
 Wall time: 4 ms</span></code></pre></div></div></div></div>
 <!-- a cell with no input, whose outputs fill its block: two elements on one box (code-cell and cell-output), a crop each -->
 <div id="selftest-cell-out" class="myst-jp-nb-block relative group/block"><div data-name="outputs-container" class="max-w-full overflow-y-visible m-0 group not-prose relative text-left"><div style="height:60px;background:#888888"></div></div></div>
+<!-- a cell whose outputs a cap clips (the theme's collapsed-output body: max-height, overflow hidden): its crop is the
+     part the cap shows, 100 px of its 300 px box, which metrics.csv keeps (the owner's ruling, "Crop what's visible") -->
+<div id="selftest-cell-cap" class="myst-jp-nb-block relative group/block"><div class="qe-collapse qe-collapse--output"><div class="qe-collapse__body" style="max-height:100px;overflow:hidden"><div data-name="outputs-container" class="max-w-full overflow-y-visible m-0 group not-prose relative text-left"><div style="height:300px;background:#cccccc"></div></div></div></div></div>
 <!-- a solution drawn as a dropdown: solution and solution-dropdown select the one element, cropped once, under
      solution, the first of the two in the table's order -->
 <details id="selftest-sol-2" class="myst-exercise" style="display:block;height:48px;overflow:hidden"><summary class="myst-exercise-header"><div class="myst-exercise-title">Solution to Exercise 2</div></summary><div class="myst-exercise-body"><p>The answer.</p></div></details>
+<!-- a bar fixed inside the content, under the header, as the theme draws some (its outline and its "↑ Top" bar are):
+     chrome too, hidden while each shot is taken; at the top, so it never lies over a control a behaviour presses -->
+<div class="qe-selftest-top" style="position:fixed;top:48px;left:0;right:0;height:40px;background:#ff00ff;z-index:10"></div>
 <script>document.querySelector(".qe-collapse__bar").addEventListener("click", function () {
   const c = this.closest(".qe-collapse"); c.dataset.expanded = c.dataset.expanded === "true" ? "false" : "true"; });</script>
 </main></article>

@@ -40,11 +40,14 @@ async function within(list, ms) {
  */
 export async function settleGrowing(list, deadline, pause = 250) {
   const left = () => Math.max(0, deadline - Date.now());
-  for (let seen = -1; seen < list.length && left() > 0;) {
+  let seen = -1;
+  while (seen < list.length && left() > 0) {
     seen = list.length;
     if (!await within(list.slice(), left())) return false;
     await new Promise((r) => setTimeout(r, Math.min(pause, left())));
   }
+  // the deadline came while the list still grew: what came since the last round was not waited for
+  if (seen < list.length) return false;
   return within(list.slice(), 0);
 }
 
@@ -323,7 +326,7 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     // the crops: after the counts, the metrics and the fonts, in this load (D19, decisions 3, 6 and 7)
     let crops = null;
     if (run.crops) {
-      try { crops = await cropReading(page, { plan, where, content: theme.content, dir: run.crops.dir, buildInfo: stem === theme.buildInfoPage }); }
+      try { crops = await cropReading(page, { plan, where, content: theme.content, dir: run.crops.dir, deadline: run.crops.deadline ?? Infinity, buildInfo: stem === theme.buildInfoPage }); }
       catch (e) { crops = { files: [], excluded: [], faults: [{ ...where, kind: "crop", family: null, n: null, why: `the reading's crops could not be taken: ${oneLine(e.message, 200)}` }], ms: 0 }; }
     }
     return { rows, counts, uncounted, metrics, faults, fonts, crops };
@@ -352,7 +355,8 @@ async function pool(tasks, jobs) {
  * (table.mjs's readDrawn), or null for no counts; the counts are taken in the page-wide checks' loads, so none are
  * taken without them. `metrics` (default true) measures every surface the counts find shown; none without counts.
  * `labels` is each page's source labels ({ page: [label, …] }, visual.mjs's sourceLabels), the only ids a key takes.
- * `crops` ({ dir }, or null for none) crops every shown surface into `dir`, after the metrics, which it needs.
+ * `crops` ({ dir, deadline }, or null for none) crops every shown surface into `dir`, after the metrics, which it needs,
+ * none past `deadline` (ms since the epoch: the run's crop budget).
  * Resolves to { rows, counts, uncounted, metrics, faults, fonts, crops, browserVersion }, the rows in the order: features in
  * the table's order (light, then dark; present, then behaviour), then pages in the site's order (desktop, tablet,
  * phone; light, then dark); the counts in the pages' order, then the families in the drawn table's order; `uncounted`

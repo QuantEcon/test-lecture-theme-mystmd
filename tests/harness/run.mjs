@@ -26,7 +26,8 @@
 // those read from lectures/<page>.md), --only id,id (those features only), --pages stem,stem (the page-wide checks,
 // and so the counts and metrics, on those pages only; the behaviours still read the whole site's order), --no-pages
 // (no page-wide checks, and so no counts or metrics), --quiet.
-// HARNESS_CHROMIUM=<path> runs another Chromium build than the one Playwright installed.
+// HARNESS_CHROMIUM=<path> runs another Chromium build than the one Playwright installed. HARNESS_CROP_BUDGET=<ms> sets the
+// run's crop budget (15 minutes): past it, from the run's start, no crop is taken.
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -37,7 +38,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { toCsv, toCountsCsv, toMetricsCsv, sanitiseMetricRows, CHECKS, RESULTS, SCHEMES } from "./lib/csv.mjs";
 import { runChecks } from "./lib/engine.mjs";
-import { CROP_SHOT, CROP_STYLE, KEY_KINDS, KEY_RULES, VOLATILE, clearCrops, cropDigest, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
+import { CROP_SHOT, CROP_STYLE, KEY_KINDS, KEY_RULES, VOLATILE, clearCrops, cropBudget, cropDigest, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
 import YAML from "yaml";
 import { readDrawn, readTable } from "./lib/table.mjs";
 import { normaliseBase, serve } from "./lib/server.mjs";
@@ -177,21 +178,23 @@ async function main() {
 
   // the crops (D19): an earlier run's cleared first (only the files named as crops are), as an earlier counts.csv is,
   // so none sits beside rows that do not name it; then crops/ made. A step that fails is a crop problem, never a
-  // failed run: crops/ not made, no crops taken
+  // failed run: where an earlier run's crops cannot be cleared, or crops/ made, no crop is taken
   const cropDir = join(o.out, "crops"), cropFaults = [];
   const cropFault = (why) => cropFaults.push({ page: null, viewport: null, scheme: null, kind: "crop", family: null, n: null, why: oneLine(why, 300) });
   const cropsTried = measuring && !o.noCrops;
   let cropping = cropsTried;
-  try { await clearCrops(cropDir); } catch (e) { cropFault(`an earlier run's crops could not be cleared from crops/: ${e.message}`); }
+  try { await clearCrops(cropDir); }
+  catch (e) { if (cropping) { cropping = false; cropFault(`crops/ could not be read to clear an earlier run's crops, so no crop is taken (any file in it is an earlier run's): ${e.message}`); } }
   if (cropping) {
-    try { await mkdir(cropDir, { recursive: true }); } catch (e) { cropping = false; cropFault(`crops/ could not be made, so no crops were taken: ${e.message}`); }
+    try { await mkdir(cropDir, { recursive: true }); } catch (e) { cropping = false; cropFault(`crops/ could not be made, so no crop is taken: ${e.message}`); }
   }
+  const budget = cropBudget(process.env.HARNESS_CROP_BUDGET);
 
   const started = new Date();
   let done = 0;
   const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, browserVersion } = await runChecks({
     theme, table, drawn: counting ? drawn : null, site, order, pages, jobs: o.jobs, only: o.only, pageChecks: o.pageChecks, metrics: measuring, labels,
-    crops: cropping ? { dir: cropDir } : null,
+    crops: cropping ? { dir: cropDir, deadline: Date.now() + budget } : null,
     onTask: (what, r) => { done++; if (!o.quiet) console.error(`[${done}] ${what}: ${r.map((x) => `${x.check} ${x.result}`).join(", ")}`); },
   });
   const buildInfo = await buildInfoCommit(site.url + theme.pagePath(theme.buildInfoPage));
@@ -235,8 +238,8 @@ async function main() {
   // the crops: what each reading wrote, left out and could not do; gathered and digested under one guard
   let crops = null;
   if (cropsTried) {
-    try { crops = cropsOf(cropReadings ?? [], metricRows, cropFaults); }
-    catch (e) { cropFault(`the crops could not be gathered: ${e.message}`); crops = { files: [], faults: cropFaults, failed: true }; }
+    try { crops = { ...cropsOf(cropReadings ?? [], metricRows, cropFaults), budget }; }
+    catch (e) { cropFault(`the crops could not be gathered: ${e.message}`); crops = { files: [], faults: cropFaults, failed: true, budget }; }
   }
   const provenance = {
     schema: 3,
@@ -392,7 +395,7 @@ async function main() {
 }
 
 /** A problem with the metrics or the crops, in words. */
-const faultWords = (x) => `${x.kind}: ${x.page ? `${x.page} ${x.family ?? "(body text)"} ${x.viewport} ${x.scheme}${x.n ? ` n ${x.n}` : ""}` : "(the run)"}: ${x.why}`;
+const faultWords = (x) => `${x.kind}: ${x.page ? `${x.page} ${x.family ?? (x.kind === "body text" ? "(body text)" : "(the reading)")} ${x.viewport} ${x.scheme}${x.n ? ` n ${x.n}` : ""}` : "(the run)"}: ${x.why}`;
 
 /**
  * The crops, gathered: every reading's files, exclusions and problems (`faults`, the run's own first), the rows that
@@ -407,6 +410,7 @@ function cropsOf(readings, rows, faults) {
     files, excluded, faults, readings: readings.length,
     rows: named.length, shared: named.filter((m) => !m.crop.startsWith(`${m.family}/`)).length,
     bytes: files.reduce((n, f) => n + f.bytes, 0), digest: cropDigest(files),
+    clipped: files.filter((f) => f.shown).map((f) => ({ path: f.path, page: f.page, viewport: f.viewport, scheme: f.scheme, family: f.family, box: f.box, shown: f.shown })),
     seconds: Math.round(readings.reduce((n, r) => n + (r.ms ?? 0), 0) / 100) / 10,
   };
 }
@@ -423,7 +427,9 @@ function cropsProvenance(c) {
   return {
     dir: "crops/",
     path: "<family>/<page>-<viewport>-<scheme>-<n>.png, the family and n of the first row in metrics.csv's order whose surface is the element; family ids refused unless [a-z0-9-]",
-    shot: { ...CROP_SHOT, style: CROP_STYLE, how: "Playwright's element screenshot of each shown surface, after the counts, the metrics and the fonts, in the same page load; every fixed or sticky element outside the content root marked before the shots, and hidden, its box kept, by the style while each is taken; nothing opened, so folded content is not cropped" },
+    shot: { ...CROP_SHOT, style: CROP_STYLE, how: "Playwright's element screenshot of each shown surface, after the counts, the metrics and the fonts, in the same page load; the chrome (every fixed element that does not hold the surface being shot, wherever it is, and every sticky element outside the content root that does not hold it) hidden, its box kept, by the style while each is taken: every fixed element, and every sticky one outside the content, marked before the reading's shots, and the marks on the surface's own ancestors lifted for its shot; nothing opened, so folded content is not cropped; a crop is 0 to 2 px larger than a box whose edges fall between pixels, as Playwright takes the box's enclosing whole pixels" },
+    clipping: "where an ancestor clips a surface (overflow other than visible, or paint containment), its crop is the part a reader sees at load: the box intersected with every clipping ancestor's padding box, shot with the page screenshot's clip (the owner's ruling, 2026-11-29, \"Crop what's visible\"); metrics.csv's width and height stay the box, and `clipped` lists each such crop with its box and shown sizes; a surface its ancestors clip whole is left out",
+    limits: { shot_seconds: 15, fonts_grace_seconds: 1.5, reading_seconds: 300, run_budget_seconds: c.budget / 1000, rule: "a web font still loading 1.5 s after the reading's fonts wait skips the reading's crops (Playwright waits for the page's fonts before each shot); a shot that times out stops the reading's crops; a reading's crops stop at 300 s, and the run's at its budget from its start (HARNESS_CROP_BUDGET); each is one crop problem for the surfaces not cropped" },
     one_file_per_element: "an element several families select is shot once, under the first family in the table's order, and every family's row names that file; distinct elements that only share a box each have their own",
     files: c.files.length,
     bytes: c.bytes,
@@ -433,8 +439,9 @@ function cropsProvenance(c) {
     seconds: c.seconds,
     digest: c.digest,
     digest_rule: "the SHA-256 of every crop's `<path> <sha256>`, one per line, sorted",
+    clipped: c.clipped ?? [],
     volatile_patterns: VOLATILE,
-    excluded: { rule: "no crop for any surface of the build_info page, nor for one whose visible text (innerText) holds one of volatile_patterns; their metrics rows stay, with crop and sha256 empty", by: excludedBy(c.excluded ?? []), rows: c.excluded ?? [] },
+    excluded: { rule: "no crop for any surface of the build_info page, for one whose visible text (innerText) holds one of volatile_patterns, nor for one its ancestors clip whole; their metrics rows stay, with crop and sha256 empty", by: excludedBy(c.excluded ?? []), rows: c.excluded ?? [] },
     fault_count: c.faults.length,
     faults: c.faults,
   };
@@ -446,6 +453,7 @@ function cropsSummary(c, rowCount, jobs, runSeconds) {
   const left = rowCount - c.rows, ex = (c.excluded ?? []).length;
   return [
     `crops/: ${c.files.length} files, ${(c.bytes / 1e6).toFixed(1)} MB (${c.bytes} bytes), named by ${c.rows} of metrics.csv's ${rowCount} rows (${c.shared} of them another family's file, one file per element); not cropped: ${left} rows (${ex} left out: ${by || "none"}${left - ex ? `; ${left - ex} by a crop problem or a refused family id` : ""}).`,
+    (c.clipped ?? []).length ? `Clipped to what their ancestors show: ${c.clipped.length} crop(s): ${[...new Set(c.clipped.map((x) => `${x.family} on ${x.page}, box ${x.box}, shown ${x.shown}`))].slice(0, 8).join("; ")}${new Set(c.clipped.map((x) => `${x.family} on ${x.page}, box ${x.box}, shown ${x.shown}`)).size > 8 ? "; …" : ""}.` : "Clipped to what their ancestors show: none.",
     `Cropped in ${c.seconds} s of the readings' time (${c.readings} readings, ${jobs} at a time); the run took ${Math.round(runSeconds)} s.`,
     `Digest: ${c.digest} (the SHA-256 of every crop's path and SHA-256, one per line, sorted).`,
     c.faults.length ? `Crop problems: ${c.faults.length}: ${c.faults.slice(0, 6).map(faultWords).join("; ")}${c.faults.length > 6 ? "; …" : ""}` : "Crop problems: none.",

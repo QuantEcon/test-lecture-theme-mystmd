@@ -54,15 +54,19 @@
 //
 // The crops (D19, decisions 3, 6 and 7) are taken in the same runs. The expected metrics' `crop` column names the file
 // each surface's row must name (their `sha256` is left empty, as a crop's bytes differ by platform), and every crop is
-// checked by structure, not bytes (cropProblems): the file is there, its size is the box's to within 1 px, its SHA-256
-// is the row's, and no pixel of a fixed header is in it; and every PNG is one a row names. Good long_cells holds their
-// cases: a header fixed at the top of the window, outside the content, across a cell taller than every viewport; a
-// cell timed by %%time (left out, with its output); a cell with no input whose output fills it (two elements on one
-// box, a crop each); and a dropdown solution that solution and solution-dropdown both select (one file, under
-// solution). Both sites' build_info pages are left out whole. The unit cases add the crops' own rules on a page of
-// their own, with a control shot that shows the header the style hides; and cropCheck runs run.mjs for the crops'
-// record (provenance, the notices, the digest), --no-crops, and a crop problem of each kind it can force, which must
-// warn and never fail the run.
+// checked by structure, not bytes (cropProblems): the file is there, its size is the box's (a clipped crop's, the size
+// shown) to within 1 px, or up to 2 px over a fractional size, its SHA-256 is the row's, and no pixel of the fixtures'
+// chrome is in it; and every PNG is one a row names. Good long_cells holds their cases: the chrome (a header fixed at
+// the top of the window and a bar sticky at the top, outside the content, and a "↑ Top" bar fixed inside it) across a
+// cell taller than every viewport; a cell timed by %%time (left out, with its output); a cell with no input whose
+// output fills it (two elements on one box, a crop each); a cell whose output a cap clips (cropped to what it shows,
+// the owner's ruling of 2026-11-29); and a dropdown solution that solution and solution-dropdown both select (one
+// file, under solution). Both sites' build_info pages are left out whole. The unit cases add the crops' own rules on
+// pages of their own, with a control shot that shows the header the style hides, a web font held back, a shot that
+// times out and a spent budget; cropCheck runs run.mjs for the crops' record (provenance, the clipped crops, the
+// notices, the digest), --no-crops, a crop problem of each kind it can force, a crops/ that cannot be read and a spent
+// budget, which must warn and never fail the run; and brokenFontCheck's first run must skip each reading's crops while
+// a font is held, quickly.
 //
 // Exit 1 on any mismatch, so the job fails before the real run. In GitHub Actions each site's mismatches are also an
 // ::error:: annotation, so the run's annotations say what CI read.
@@ -85,7 +89,7 @@ import { loadTimeout, oneLine } from "../lib/util.mjs";
 import { readDrawn, readTable } from "../lib/table.mjs";
 import { fontWait, settleGrowing } from "../lib/engine.mjs";
 import { docutilsId, mystIdentifier } from "../lib/labels.mjs";
-import { CROP_SHOT, VOLATILE, bodyText, clearCrops, cropDigest, cropPath, cropReading, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, metricRow, optionLabels, pngSize, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
+import { CROP_SHOT, VOLATILE, bodyText, clearCrops, cropBudget, cropDigest, cropPath, cropReading, fingerprint, keyOf as surfaceKey, labelSites, labelsIn, mathsEngines, measureDrawn, metricRow, optionLabels, pngSize, renderedFonts, sourceLabels, tieOf } from "../lib/visual.mjs";
 import theme from "../theme.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -175,13 +179,18 @@ async function check(name, dir, base, table) {
     const wantMetrics = parseMetricsCsv(await readFile(join(HERE, `expected-${name}-metrics.csv`), "utf8"));
     problems.push(...compareMetrics(wantMetrics, metrics));
     for (const f of faults) problems.push(`metrics: ${f.page} ${f.family} ${f.viewport} ${f.scheme} ${f.n}: ${f.why}`);
-    // the crops: by structure, every one the rows name, and the exclusions the expected crop column gives
-    problems.push(...await cropProblems(metrics, cropDir));
+    // the crops: by structure, every one the rows name (a clipped one at the size shown), the exclusions the expected
+    // crop column gives, and on the good site the capped output's crops, clipped to the 100 px its cap shows
     const files = crops.flatMap((c) => c.files), excluded = crops.flatMap((c) => c.excluded);
+    const clipped = files.filter((f) => f.shown);
+    problems.push(...await cropProblems(metrics, cropDir, new Map(clipped.map((f) => [f.path, f.shown]))));
+    const wantClipped = name === "good" ? 6 : 0;
+    if (clipped.length !== wantClipped || clipped.some((f) => !f.path.startsWith("cell-output/long_cells-") || !/x300$/.test(f.box) || !/x100$/.test(f.shown)))
+      problems.push(`crops: expected ${wantClipped} crop(s) clipped to what an ancestor shows (the capped output on long_cells, a 300 px box, 100 px shown), got ${JSON.stringify(clipped.map((f) => `${f.path} ${f.box} ${f.shown}`)).slice(0, 300)}`);
     for (const f of crops.flatMap((c) => c.faults)) problems.push(`crops: ${f.page} ${f.family} ${f.viewport} ${f.scheme} ${f.n}: ${f.why}`);
     const wantExcluded = wantMetrics.filter((m) => !m.crop).length;
     if (excluded.length !== wantExcluded) problems.push(`crops: expected ${wantExcluded} rows left out (build_info's, and those whose visible text is build-varying), got ${excluded.length}`);
-    console.log(`${problems.length ? "FAIL" : "ok  "} ${name} at ${base}: ${want.length} expected rows, ${rows.length} written; ${wantCounts.length} expected counts, ${counts.length} taken; ${wantMetrics.length} expected metrics, ${metrics.length} taken; ${files.length} crops, ${excluded.length} rows left out${problems.length ? `; ${problems.length} mismatch(es)` : ""}`);
+    console.log(`${problems.length ? "FAIL" : "ok  "} ${name} at ${base}: ${want.length} expected rows, ${rows.length} written; ${wantCounts.length} expected counts, ${counts.length} taken; ${wantMetrics.length} expected metrics, ${metrics.length} taken; ${files.length} crops (${clipped.length} clipped), ${excluded.length} rows left out${problems.length ? `; ${problems.length} mismatch(es)` : ""}`);
     for (const p of problems) console.log(`       ${p}`);
     return problems;
   } finally {
@@ -220,8 +229,8 @@ function decodePng(buf) {
   return { ...size, channels, data };
 }
 
-// The colour of the fixtures' fixed header (good long_cells, and the unit page's): a crop holding any pixel of it has
-// the header across it
+// The colour of the fixtures' chrome (good long_cells, and the unit page's: a header fixed at the top, a sticky bar
+// outside the content, a "↑ Top" bar fixed inside it): a crop holding any pixel of it has chrome across it
 const HEADER = [255, 0, 255];
 /** How many of a decoded PNG's pixels are the fixed header's colour. */
 function headerPixels(png) {
@@ -232,11 +241,13 @@ function headerPixels(png) {
 
 /**
  * The crops by structure, not bytes (the self-test runs on macOS and Linux, whose fonts differ): every row that names
- * a crop has a SHA-256 and the file is there under `dir`, its hash the row's, its size the row's box to within 1 px,
- * and no pixel of the fixed header in it; every row with no crop has no hash; and every PNG under `dir` is one a row
- * names. Mismatches, as strings.
+ * a crop has a SHA-256 and the file is there under `dir`, its hash the row's, its size the row's box (or, for a crop
+ * its ancestors clip, its shown size, from `shown`: path to "WxH") to within 1 px, or up to 2 px over where that size is
+ * fractional (Playwright takes the enclosing whole pixels), and no pixel of the chrome in it; every row with no crop has
+ * no hash; and every PNG under `dir` is one a row names. Mismatches, as strings.
  */
-async function cropProblems(metrics, dir) {
+const sizeFits = (px, want) => Math.abs(px - want) <= 1 || (!Number.isInteger(want) && px - want >= 0 && px - want <= 2);
+async function cropProblems(metrics, dir, shown = new Map()) {
   const problems = [], seen = new Map();
   for (const m of metrics) {
     const where = `crops: ${metricKeyOf(m)}`;
@@ -251,9 +262,10 @@ async function cropProblems(metrics, dir) {
     const f = seen.get(m.crop);
     if (f.why) { problems.push(`${where}: crops/${m.crop}: ${f.why}`); continue; }
     if (f.sha !== m.sha256) problems.push(`${where}: crops/${m.crop}'s SHA-256 is ${f.sha.slice(0, 12)}…, the row's ${m.sha256.slice(0, 12)}…`);
-    if (Math.abs(f.png.width - Number(m.width)) > 1 || Math.abs(f.png.height - Number(m.height)) > 1) problems.push(`${where}: crops/${m.crop} is ${f.png.width}×${f.png.height} px, the box ${m.width}×${m.height}`);
+    const [w, h] = shown.has(m.crop) ? shown.get(m.crop).split("x").map(Number) : [Number(m.width), Number(m.height)];
+    if (!sizeFits(f.png.width, w) || !sizeFits(f.png.height, h)) problems.push(`${where}: crops/${m.crop} is ${f.png.width}×${f.png.height} px, ${shown.has(m.crop) ? "shown" : "the box"} ${w}×${h}`);
     const header = headerPixels(f.png);
-    if (header) problems.push(`${where}: crops/${m.crop} holds ${header} pixel(s) of the fixed header`);
+    if (header) problems.push(`${where}: crops/${m.crop} holds ${header} pixel(s) of the fixtures' chrome`);
   }
   const files = (await readdir(dir, { recursive: true }).catch(() => [])).filter((f) => f.endsWith(".png")).map((f) => f.split(sep).join("/"));
   for (const f of files) if (!seen.has(f)) problems.push(`crops: crops/${f} is named by no row`);
@@ -334,7 +346,7 @@ async function drawnCheck(dir, base) {
       if (!/^\d+\.\d+\.\d+/.test(prov.environment?.browser?.build ?? "")) say(`expected provenance environment.browser.build, got ${JSON.stringify(prov.environment?.browser)}`);
       if (metrics) {
         problems.push(...compareMetrics(wantMetrics, parseMetricsCsv(measured)));
-        problems.push(...await cropProblems(parseMetricsCsv(measured), join(out, "crops")));
+        problems.push(...await cropProblems(parseMetricsCsv(measured), join(out, "crops"), shownOf(prov)));
         const m = prov.metrics, f = prov.environment?.fonts;
         if (m?.rows !== wantMetrics.length || m?.tied_to_counts !== true || m?.content !== theme.content || m?.body_text !== theme.bodyText || m?.faults?.length !== 0 || m?.readings?.taken !== 6
           || !String(m?.labels?.from).endsWith("labels.yml") || m?.labels?.pages !== Object.keys(labels).length)
@@ -437,7 +449,7 @@ async function unitChecks() {
     [60000, 5000, 60000, 60000, 60000, 600000, 60000]);
   // the wait for a list of font requests that grows while it is waited for (engine.mjs's settleGrowing): a request
   // the last answer led to, 100 ms on, is still waited for (its 250 ms pause; none, or one of 0 ms, misses it); a list
-  // that never stops growing ends at the deadline; and a request that never settles makes it false at the deadline
+  // that never stops growing ends at the deadline, false; and a request that never settles makes it false there too
   const pauseMs = (ms) => new Promise((r) => setTimeout(r, ms));
   {
     const list = [], led = { settled: false };
@@ -447,9 +459,9 @@ async function unitChecks() {
   {
     const list = [Promise.resolve()], started = Date.now();
     const growing = Array.from({ length: 4 }, () => setInterval(() => list.push(Promise.resolve()), 0));
-    const r = await Promise.race([settleGrowing(list, Date.now() + 300).then(() => Date.now() - started < 1500), pauseMs(3000).then(() => "still waiting after 3 s")]);
+    const r = await Promise.race([settleGrowing(list, Date.now() + 300).then((all) => [all, Date.now() - started < 1500]), pauseMs(3000).then(() => "still waiting after 3 s")]);
     growing.forEach(clearInterval);
-    eq("fonts: a wait whose list never stops growing ends at its deadline", r, true);
+    eq("fonts: a wait whose list never stops growing ends at its deadline, false", r, [false, true]);
   }
   {
     const started = Date.now();
@@ -463,6 +475,10 @@ async function unitChecks() {
   // key, and a block that is not YAML gives none
   eq("labels: a directive's YAML options as YAML reads them: a list, a block scalar, no space after the colon, not YAML",
     [optionLabels("label: [a]"), optionLabels("name: >-\n  fig-x\n"), optionLabels("name:fig"), optionLabels("label: [a\n  b: : :")], [[], ["fig-x"], [], []]);
+  eq("labels: a directive's YAML options as written: a number is its digits, and a key written twice its last value",
+    [optionLabels("name: 2023"), optionLabels("label: 1.50"), optionLabels("name: a\nname: b")], [["2023"], ["1.50"], ["b"]]);
+  eq("crops: HARNESS_CROP_BUDGET sets the run's crop budget only to a finite number of ms in (0, 3600000]", ["Infinity", "1", "0", "abc", undefined, "3600000", "3600001"].map(cropBudget),
+    [900000, 1, 900000, 900000, 900000, 3600000, 900000]);
   eq("labels: a page's directives' YAML options, read as YAML",
     [...labelsIn(":::{figure} a.png\n---\nlabel: [a]\n---\n:::\n:::{figure} b.png\n---\nname: >-\n  fig-x\n---\n:::\n:::{figure} c.png\n---\nname:fig\n---\n:::\n")], ["fig-x"]);
   const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
@@ -578,17 +594,26 @@ async function unitChecks() {
 }
 
 // The crops' own rules, on a page of their own: a fixed header outside the content, with a child that sets its own
-// visibility, lies across a surface taller than the window (a control shot without the style shows it), an element two
-// families select, with a sticky element inside it that the content keeps, an element whose visible
-// text is build-varying, a family whose id is no path's, and the build_info page; and the path, the PNG size, the
-// digest and the clearing of an earlier run's crops.
+// visibility, and a "↑ Top" bar fixed inside it lie across a surface taller than the window (a control shot without the
+// style shows the header); a fixed box holding a surface stays for that surface's shot alone; an element two families
+// select, with a sticky element inside it that the content keeps; an element whose visible text is build-varying; a
+// family whose id is no path's; an element animated without end (animations disabled: drawn as it is without them); a
+// surface an ancestor caps (its crop the part shown); and the build_info page. Then a content root inside a sticky
+// wrapper, a web font held back (no crop, one problem, quickly), a shot that times out (the reading's crops stop), and a
+// run whose crop budget is spent; and the path, the PNG size, the digest and the clearing of an earlier run's crops.
 const CROP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font:16px sans-serif;background:#ffffff}
-.c{display:block;width:300px;height:40px;background:#eeeeee}</style></head><body>
+.c{display:block;width:300px;height:40px;background:#eeeeee} @keyframes u-flash{from{background:#ff00ff}to{background:#ff00ff}}</style></head><body>
 <div style="position:fixed;top:0;left:0;right:0;height:48px;background:#ff00ff;z-index:10"><span style="visibility:visible;position:absolute;top:0;left:0;width:200px;height:48px;background:#ff00ff">a child that sets its own visibility</span></div>
 <main id="u-crop-root"><div class="c u-tall" style="height:1500px">tall</div><div class="c u-shared">shared<span style="position:sticky;top:0;display:inline-block;width:20px;height:20px;background:#00ff00"></span></div>
 <div class="c u-vol">CPU times: user 1 ms<br>Wall time: 2 ms</div><div class="c u-fold"><details><summary>fold</summary>Wall time: 3 ms</details></div>
 <div class="c u-bad">a family whose id is no path's</div>
-<div style="position:sticky;top:0;height:10px;background:#00ff00" class="c u-sticky"></div></main></body></html>`;
+<div style="position:sticky;top:0;height:10px;background:#00ff00" class="c u-sticky"></div>
+<div style="position:fixed;bottom:0;left:0;right:0;height:30px;background:#ff00ff;z-index:10">↑ Top, a bar fixed inside the content</div>
+<div style="position:fixed;top:300px;left:100px;width:100px;height:40px;z-index:5"><div class="c u-infixed" style="width:100px;background:#0000ff">a surface in a fixed box</div></div>
+<div class="c u-anim" style="animation:u-flash 1s infinite">animated without end</div>
+<div style="max-height:30px;overflow:hidden"><div class="c u-capped" style="height:200px">capped</div></div></main></body></html>`;
+// a decoded PNG's pixels of one colour, to within 4 levels
+const pixels = (png, [r, g, b]) => { let n = 0; for (let i = 0; i < png.data.length; i += png.channels) if (Math.abs(png.data[i] - r) <= 4 && Math.abs(png.data[i + 1] - g) <= 4 && Math.abs(png.data[i + 2] - b) <= 4) n++; return n; };
 async function cropUnits(browser, eq) {
   const where = { page: "u", viewport: "desktop", scheme: "light" };
   eq("crops: a crop's path", cropPath("code-cell", { page: "code_cells", viewport: "phone", scheme: "dark" }, 3), "code-cell/code_cells-phone-dark-3.png");
@@ -596,6 +621,12 @@ async function cropUnits(browser, eq) {
   const pair = [{ path: "b/p-desktop-light-1.png", sha256: "1".repeat(64) }, { path: "a/p-desktop-dark-2.png", sha256: "2".repeat(64) }];
   eq("crops: the digest, in any order", [cropDigest(pair), cropDigest([...pair].reverse())], Array(2).fill("49981ec311849f3e78b9b7b0d7a5eeba322b94eed35b10b2c8a338bf7cc2b702"));
   const work = await mkdtemp(join(tmpdir(), "harness-selftest-cropunit-"));
+  // the plan of a page's surfaces: each family's selector's rows, with their elements
+  const planOf = async (page, families) => {
+    const plan = [];
+    for (const [family, sel] of families) for (const sf of (await measureDrawn(page, sel, UNIT_THEME)).surfaces) plan.push({ row: metricRow(where, family, sf, null, new Map()), el: sf.el });
+    return plan;
+  };
   try {
     // an earlier run's crops cleared: only files named as crops are, in directories named as families
     const old = join(work, "old");
@@ -609,32 +640,59 @@ async function cropUnits(browser, eq) {
     await clearCrops(join(work, "none"));
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(CROP_PAGE);
-    const plan = [];
-    for (const [family, sel] of [["tall", ".u-tall"], ["first", ".u-shared"], ["vol", ".u-vol"], ["second", ".u-shared"], ["fold", ".u-fold"], ["Bad_Id", ".u-bad"]]) {
-      for (const sf of (await measureDrawn(page, sel, UNIT_THEME)).surfaces) plan.push({ row: metricRow(where, family, sf, null, new Map()), el: sf.el });
-    }
+    const plan = await planOf(page, [["tall", ".u-tall"], ["first", ".u-shared"], ["vol", ".u-vol"], ["second", ".u-shared"], ["fold", ".u-fold"], ["Bad_Id", ".u-bad"], ["infixed", ".u-infixed"], ["anim", ".u-anim"], ["capped", ".u-capped"]]);
     const dir = join(work, "crops");
     const got = await cropReading(page, { plan, where, content: "#u-crop-root", dir });
-    eq("crops: one file per element (shared under the first family), a build-varying one left out, folded text not read, a refused family id",
-      { files: got.files.map((f) => f.path), rows: plan.map((p) => `${p.row.family} ${p.row.crop}`), excluded: got.excluded.map((x) => `${x.family} ${x.why}`), faults: got.faults.map((f) => `${f.family} ${/refused/.test(f.why)}`) },
-      { files: ["tall/u-desktop-light-1.png", "first/u-desktop-light-1.png", "fold/u-desktop-light-1.png"],
-        rows: ["tall tall/u-desktop-light-1.png", "first first/u-desktop-light-1.png", "vol ", "second first/u-desktop-light-1.png", "fold fold/u-desktop-light-1.png", "Bad_Id "],
-        excluded: ["vol volatile: Wall time:"], faults: ["Bad_Id true"] });
+    const crop = (f) => `${f}/u-desktop-light-1.png`;
+    eq("crops: one file per element (shared under the first family), a build-varying one left out, folded text not read, a refused family id, a capped surface's shown part",
+      { files: got.files.map((f) => f.path), rows: plan.map((p) => `${p.row.family} ${p.row.crop}`), excluded: got.excluded.map((x) => `${x.family} ${x.why}`), faults: got.faults.map((f) => `${f.family} ${/refused/.test(f.why)}`),
+        clipped: got.files.filter((f) => f.shown).map((f) => `${f.path} ${f.box} ${f.shown}`) },
+      { files: ["tall", "first", "fold", "infixed", "anim", "capped"].map(crop),
+        rows: ["tall", "first", "vol", "second", "fold", "Bad_Id", "infixed", "anim", "capped"].map((f) => `${f} ${{ vol: "", Bad_Id: "", second: crop("first") }[f] ?? crop(f)}`),
+        excluded: ["vol volatile: Wall time:"], faults: ["Bad_Id true"], clipped: [`${crop("capped")} 300x200 300x30`] });
     // a crop not where it should be is a mismatch, never a crash
-    const decoded = async (f) => { try { return decodePng(await readFile(join(dir, f))); } catch { return null; } };
-    const tall = await readFile(join(dir, "tall/u-desktop-light-1.png")).catch(() => null), tallPng = await decoded("tall/u-desktop-light-1.png");
+    const decoded = async (f, at = dir) => { try { return decodePng(await readFile(join(at, f))); } catch { return null; } };
+    const tall = await readFile(join(dir, crop("tall"))).catch(() => null), tallPng = await decoded(crop("tall"));
     const control = await page.locator(".u-tall").screenshot(CROP_SHOT);
-    eq("crops: the tall surface's crop is its box, with no pixel of the fixed header, which a shot without the style shows",
-      { size: tall && pngSize(tall), header: tallPng && headerPixels(tallPng), control: headerPixels(decodePng(control)) > 0, sha: !!tall && plan[0].row.sha256 === createHash("sha256").update(tall).digest("hex") },
-      { size: { width: 300, height: 1500 }, header: 0, control: true, sha: true });
-    const greens = (png) => { let n = 0; for (let i = 0; i < png.data.length; i += png.channels) if (png.data[i] <= 4 && png.data[i + 1] >= 251 && png.data[i + 2] <= 4) n++; return n; };
-    const shared = await decoded("first/u-desktop-light-1.png");
-    eq("crops: a sticky element inside the content stays in the crop of the surface it is in", !!shared && greens(shared) > 0, true);
-    eq("crops: the marks are gone after the shots", await page.evaluate(() => document.querySelectorAll("[data-harness-hide]").length), 0);
-    const info = await cropReading(page, { plan: plan.map((p) => ({ ...p, row: { ...p.row, crop: "", sha256: "" } })), where, content: "#u-crop-root", dir: join(work, "info"), buildInfo: true });
+    eq("crops: the tall surface's crop is its box, with no pixel of the chrome, fixed outside the content or inside it, nor of a fixed box holding another surface; a shot without the style shows the header",
+      { size: tall && pngSize(tall), header: tallPng && headerPixels(tallPng), blue: tallPng && pixels(tallPng, [0, 0, 255]), control: headerPixels(decodePng(control)) > 0, sha: !!tall && plan[0].row.sha256 === createHash("sha256").update(tall).digest("hex") },
+      { size: { width: 300, height: 1500 }, header: 0, blue: 0, control: true, sha: true });
+    const shared = await decoded(crop("first")), infixed = await decoded(crop("infixed")), anim = await decoded(crop("anim")), capped = await decoded(crop("capped"));
+    eq("crops: a sticky element inside the content stays in the crop of the surface it is in", !!shared && pixels(shared, [0, 255, 0]) > 0, true);
+    eq("crops: a fixed box holding the surface being shot stays for its shot", !!infixed && pixels(infixed, [0, 0, 255]) > 0, true);
+    eq("crops: an animation without end is not drawn (animations disabled)", anim && [headerPixels(anim), pixels(anim, [238, 238, 238]) > 0], [0, true]);
+    eq("crops: a capped surface's crop is the part its ancestor shows", capped && [capped.width, capped.height, pixels(capped, [238, 238, 238]) > 0], [300, 30, true]);
+    eq("crops: the marks are gone after the shots", await page.evaluate(() => document.querySelectorAll("[data-harness-hide], [data-harness-hide-lifted]").length), 0);
+    const fresh = () => plan.map((p) => ({ ...p, row: { ...p.row, crop: "", sha256: "" } }));
+    const info = await cropReading(page, { plan: fresh(), where, content: "#u-crop-root", dir: join(work, "info"), buildInfo: true });
     eq("crops: none on the build_info page, every row left out", { files: info.files.length, excluded: info.excluded.length, why: [...new Set(info.excluded.map((x) => x.why))] }, { files: 0, excluded: plan.length, why: ["build_info"] });
+    const spent = await cropReading(page, { plan: fresh(), where, content: "#u-crop-root", dir: join(work, "spent"), deadline: Date.now() - 1 });
+    eq("crops: none once the run's crop budget is spent, one problem for the reading", { files: spent.files.length, faults: spent.faults.map((f) => `${f.family} ${/budget is spent/.test(f.why)}`) }, { files: 0, faults: ["Bad_Id false", "null true"] });
     eq("crops: the build-varying text", VOLATILE, ["Wall time:", "CPU times:", "Run Time (s)"]);
     await page.close();
+    // a content root inside a sticky wrapper: the wrapper is marked as chrome, and lifted for the shots of the surfaces
+    // inside it
+    const wrapped = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await wrapped.setContent(`<!doctype html><html><head><style>body{margin:0} .c{display:block;width:300px;height:40px}</style></head><body><div style="position:sticky;top:0"><main id="u-wrapped"><div class="c u-w" style="background:#0000ff">in a sticky wrapper</div></main></div></body></html>`);
+    const w = await cropReading(wrapped, { plan: await planOf(wrapped, [["wrapped", ".u-w"]]), where, content: "#u-wrapped", dir: join(work, "wrapped") });
+    const wPng = await decoded(crop("wrapped"), join(work, "wrapped"));
+    eq("crops: a surface inside a sticky wrapper round the content is drawn", { files: w.files.length, blue: !!wPng && pixels(wPng, [0, 0, 255]) > 0 }, { files: 1, blue: true });
+    await wrapped.close();
+    // a web font held back: Playwright waits for the page's fonts before each shot, so the reading's crops are skipped
+    // after 1.5 s, one problem
+    const held = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await held.route("**/u-held.woff2", () => {});
+    await held.setContent(`<!doctype html><html><head><style>@font-face{font-family:UHeld;src:url(https://u.invalid/u-held.woff2)} .c{display:block;width:300px;height:40px}</style></head><body><main id="u-held"><div class="c u-h1" style="font-family:UHeld">a font held back</div><div class="c u-h2">plain</div></main></body></html>`, { waitUntil: "domcontentloaded" });
+    const heldStart = Date.now();
+    const h = await cropReading(held, { plan: await planOf(held, [["held", ".u-h1"], ["plain", ".u-h2"]]), where, content: "#u-held", dir: join(work, "held") });
+    eq("crops: a web font still loading skips the reading's crops, one problem, quickly", { files: h.files.length, faults: h.faults.map((f) => `${f.family} ${/still loading/.test(f.why)}`), quick: Date.now() - heldStart < 6000 }, { files: 0, faults: ["null true"], quick: true });
+    await held.close();
+    // a shot that times out (a surface moved at every frame is never stable) stops the reading's crops
+    const moving = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await moving.setContent(`<!doctype html><html><head><style>body{margin:0} .c{display:block;width:300px;height:40px;background:#eeeeee}</style></head><body><main id="u-mv"><div class="c u-move" style="position:relative">moving</div><div class="c u-after">after</div></main><script>let frame = 0; (function f() { document.querySelector(".u-move").style.left = (frame++ % 5) + "px"; requestAnimationFrame(f); })();</script></body></html>`);
+    const mv = await cropReading(moving, { plan: await planOf(moving, [["move", ".u-move"], ["after", ".u-after"]]), where, content: "#u-mv", dir: join(work, "moving"), shotTimeout: 1000 });
+    eq("crops: a shot that times out stops the reading's crops, the rest one problem", { files: mv.files.length, faults: mv.faults.map((f) => `${f.family} ${f.family ? /the shot failed/.test(f.why) : /a shot timed out, so 1 more/.test(f.why)}`) }, { files: 0, faults: ["move true", "null true"] });
+    await moving.close();
   } finally {
     await rm(work, { recursive: true, force: true });
   }
@@ -663,6 +721,8 @@ async function siteCopy(goodDir, dir, stem) {
   return join(dir, rel === "" || rel.endsWith("/") ? join(rel, "index.html") : rel);
 }
 
+/** The shown size of each clipped crop provenance.json lists: path to "WxH". */
+const shownOf = (prov) => new Map((prov?.metrics?.crops?.clipped ?? []).map((x) => [x.path, x.shown]));
 const runMjs = (args, env) => spawnSync(process.execPath, [join(HERE, "..", "run.mjs"), ...args], { encoding: "utf8", env });
 const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; delete env.GITHUB_STEP_SUMMARY; if (!extra.GITHUB_ACTIONS) delete env.GITHUB_ACTIONS; return env; };
 
@@ -675,7 +735,10 @@ const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; del
 // file where solution's directory goes (a crop that cannot be written), the cell whose output fills it taken out of
 // the page as the shots begin (two shots that fail), and solution-dropdown's id written as no path's (refused): exit 0,
 // the "Crop problems" warning, each problem in provenance.json, and the other crops written. By the owner's ruling for
-// the metrics ("Warn, don't fail"), applied to the crops. And a file where crops/ goes: two crop problems, no crop.
+// the metrics ("Warn, don't fail"), applied to the crops. A file where crops/ goes: it cannot be read to clear, so no
+// crop is taken (none written, though the page has surfaces to shoot), one crop problem. And a run whose crop budget
+// (HARNESS_CROP_BUDGET) is spent at once: no crop, one problem a reading, exit 0. The clipped crops, the capped output
+// on long_cells, are listed in provenance.json with their box and shown sizes, and the summary counts them.
 const CROP_PAGES = "long_cells,build_info";
 const REMOVED_CELL = theme.side === "sphinx" ? "div.cell.tag_remove-input" : "#selftest-cell-out";
 async function cropCheck(goodDir, base) {
@@ -690,7 +753,10 @@ async function cropCheck(goodDir, base) {
     if (r.status !== 0) problems.push(`expected exit 0, got ${r.status} (${lastLine(r)})`);
     const prov = await provenanceOf(out), c = prov?.metrics?.crops;
     const rows = await rowsOf(join(out, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv") ?? [];
-    problems.push(...await cropProblems(rows, join(out, "crops")));
+    problems.push(...await cropProblems(rows, join(out, "crops"), shownOf(prov)));
+    const clipped = c?.clipped ?? [];
+    if (clipped.length !== 6 || clipped.some((x) => x.page !== "long_cells" || x.family !== "cell-output" || !/x300$/.test(x.box) || !/x100$/.test(x.shown)) || !r.stdout.includes("Clipped to what their ancestors show: 6 crop(s)"))
+      problems.push(`expected provenance to list the capped output's six crops with a 300 px box and 100 px shown, and the summary to count them, got ${JSON.stringify(clipped).slice(0, 300)}`);
     const named = [...new Set(rows.filter((x) => x.crop).map((x) => `${x.crop} ${x.sha256}`))].sort();
     const digest = createHash("sha256").update(named.join("\n"), "utf8").digest("hex");
     const bytes = (await Promise.all(named.map((x) => stat(join(out, "crops", x.split(" ")[0])).then((s) => s.size, () => 0)))).reduce((a, b) => a + b, 0);
@@ -731,21 +797,29 @@ new MutationObserver(() => { if (document.querySelector("[data-harness-hide]")) 
     if (r3.status !== 0 || !r3.stdout.includes("::warning title=Crop problems::24 problem(s)") || JSON.stringify(kinds) !== JSON.stringify({ refused: 6, written: 6, shot: 12 }) || c3?.fault_count !== 24
       || rows3.filter((x) => x.page === "long_cells" && x.family === "code-cell" && x.n === "1" && x.crop).length !== 6)
       problems.push(`expected exit 0, the "Crop problems" warning, and six problems of each kind (twelve shots), the tall cell still cropped, got ${JSON.stringify({ exit: r3.status, kinds, count: c3?.fault_count, warning: /::warning title=Crop problems::[^%]*/.exec(r3.stdout)?.[0] ?? null, others: f3.filter((f) => !/refused|could not be written|the shot failed/.test(f.why)).map((f) => f.why).slice(0, 3) })}`);
-    problems.push(...await cropProblems(rows3, join(out3, "crops")));
-    // and a file where crops/ goes: it cannot be cleared nor made, so no crop is taken, two crop problems, exit 0
+    problems.push(...await cropProblems(rows3, join(out3, "crops"), shownOf(await provenanceOf(out3))));
+    // a file where crops/ goes: it cannot be read to clear, so no crop is taken on a page with surfaces to shoot, one
+    // crop problem, exit 0
+    const one = (out, env = {}) => runMjs(["--dir", goodDir, "--base-path", base, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
+      "--only", "header-title", "--pages", "long_cells", "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", ...env }));
     const out4 = join(work, "out4");
     await mkdir(out4, { recursive: true });
     await writeFile(join(out4, "crops"), "a file where crops/ goes");
-    const r4 = runMjs(["--dir", goodDir, "--base-path", base, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
-      "--only", "header-title", "--pages", "build_info", "--quiet", "--out", out4], quietEnv({ GITHUB_ACTIONS: "true" }));
+    const r4 = one(out4);
     const c4 = (await provenanceOf(out4))?.metrics?.crops, f4 = (c4?.faults ?? []).map((f) => f.why);
     const rows4 = await rowsOf(join(out4, "metrics.csv"), parseMetricsCsv, problems, "metrics.csv with no crops/") ?? [];
-    if (r4.status !== 0 || !r4.stdout.includes("::warning title=Crop problems::2 problem(s)") || c4?.files !== 0 || f4.length !== 2 || !/could not be cleared/.test(f4[0]) || !/could not be made/.test(f4[1]) || !rows4.length || rows4.some((x) => x.crop))
-      problems.push(`expected a file where crops/ goes to be two crop problems (not cleared, not made), no crop taken and exit 0, got ${JSON.stringify({ exit: r4.status, files: c4?.files, faults: f4, rows: rows4.length })}`);
+    if (r4.status !== 0 || !r4.stdout.includes("::warning title=Crop problems::1 problem(s)") || c4?.files !== 0 || f4.length !== 1 || !/could not be read to clear/.test(f4[0]) || !rows4.length || rows4.some((x) => x.crop))
+      problems.push(`expected a file where crops/ goes to be one crop problem (it cannot be read to clear), no crop taken and exit 0, got ${JSON.stringify({ exit: r4.status, files: c4?.files, faults: f4, rows: rows4.length })}`);
+    // the run's crop budget spent at once: no crop, one problem a reading, exit 0
+    const out5 = join(work, "out5");
+    const r5 = one(out5, { HARNESS_CROP_BUDGET: "1" });
+    const c5 = (await provenanceOf(out5))?.metrics?.crops, f5 = c5?.faults ?? [];
+    if (r5.status !== 0 || c5?.files !== 0 || f5.length !== 6 || f5.some((f) => f.family !== null || !/budget is spent/.test(f.why)) || !r5.stdout.includes("crop: long_cells (the reading) desktop light: the run's crop budget is spent"))
+      problems.push(`expected a spent crop budget to take no crop, with one problem a reading, worded for the reading, and exit 0, got ${JSON.stringify({ exit: r5.status, files: c5?.files, faults: f5.map((f) => f.why).slice(0, 2), count: f5.length })}`);
   } finally {
     await rm(work, { recursive: true, force: true });
   }
-  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's crops on the good site built for ${base}, at ${CROP_PAGES}: written, named and left out as provenance.json says, its digest recomputed; --no-crops clears them; a crop that cannot be written, a shot that fails and a refused family id are warnings, exit 0${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's crops on the good site built for ${base}, at ${CROP_PAGES}: written, named and left out as provenance.json says, its digest recomputed; --no-crops clears them; a crop that cannot be written, a shot that fails, a refused family id, a crops/ that cannot be read and a spent budget are warnings, exit 0; the clipped crops listed${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
 }
@@ -1002,7 +1076,9 @@ async function fontCheck(goodDir, base) {
 // own that a 204 answers (neither is load()'s retry, so it stays the reading's: a fonts problem). A frame's fonts never
 // enter the fingerprint. A second run reads math, whose first load is held (load()'s retry, HARNESS_LOAD_TIMEOUT at
 // 5 s), with a chain of two fonts only the wait's pause sees whole, fetches that fail every 100 ms, and a font asked
-// for 3 s on, which a wait that ends when its fonts are in never sees.
+// for 3 s on, which a wait that ends when its fonts are in never sees; it takes no crops (--no-crops). The first run's
+// crops: its fonts held after settling are still loading when each reading's crops begin, so each reading's are skipped,
+// one crop problem each, and the run stays quick.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
 function serveBreaking(dir, base, refused) {
   let firstHeld = 0;
@@ -1118,9 +1194,17 @@ async function brokenFontCheck(goodDir, base) {
     await writeFile(intro, (await readFile(intro, "utf8")).replace(main, `<style>@font-face{font-family:SelftestReset;src:url(${base}fonts/reset.woff2)}@font-face{font-family:SelftestMissing;src:url(${base}fonts/missing.woff2)}</style><p style="font-family:SelftestReset">text in a font whose connection fails</p><p style="font-family:SelftestMissing">text in a font that answers 404</p><iframe src="${base}frame-held.html" style="width:200px;height:60px"></iframe><iframe id="selftest-nav-frame" src="${base}frame-plain.html" style="width:200px;height:60px"></iframe>${main}`).replace("</body>", `${poll}\n${navs}\n</body>`));
     server = await serveBreaking(dir, base, refused);
     const out = join(work, "out");
+    const started = Date.now();
     const r = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
       "--only", "header-title", "--pages", `${DRAWN_PAGE},intro`, "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", HARNESS_FONT_WAIT: "3000" }));
+    const seconds = Math.round((Date.now() - started) / 1000);
     if (r.status !== 0) problems.push(`expected exit 0, got ${r.status} (${lastLine(r)})`);
+    // the crops: a font held after settling is still loading at each reading's crops, and Playwright waits for the page's
+    // fonts before every shot, so each reading's crops are skipped at once, one crop problem each, and the run is quick
+    // (when each shot waited out its 15 s, this run took minutes)
+    const cropFaults = (await provenanceOf(out))?.metrics?.crops?.faults ?? [];
+    if (cropFaults.length !== 12 || cropFaults.some((f) => f.family !== null || !/still loading/.test(f.why)) || (await provenanceOf(out))?.metrics?.crops?.files !== 0 || seconds > 90)
+      problems.push(`expected a font held after settling to skip each of the twelve readings' crops, one crop problem each, quickly, got ${JSON.stringify({ faults: cropFaults.length, why: cropFaults[0]?.why?.slice(0, 120), seconds })}`);
     if (!r.stdout.includes("::warning title=Style metrics problems::")) problems.push("expected the \"Style metrics problems\" warning on stdout, and found none");
     const prov = await provenanceOf(out);
     if (prov?.metrics?.text_skip !== (theme.textSkip ?? null)) problems.push(`expected provenance to name the theme's textSkip, got ${JSON.stringify(prov?.metrics?.text_skip)}`);
@@ -1150,7 +1234,7 @@ async function brokenFontCheck(goodDir, base) {
     // pause), and late-e, asked for 3 s on, is not, as neither the failing fetches nor anything else keeps the wait going
     const out2 = join(work, "out-retry"), started2 = Date.now();
     const r2 = await runMjsAsync(["--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", await quietTable(work), "--labels", join(HERE, "labels.yml"),
-      "--only", "header-title", "--pages", "math", "--quiet", "--out", out2], quietEnv({ HARNESS_FONT_WAIT: "6000", HARNESS_LOAD_TIMEOUT: "5000" }));
+      "--only", "header-title", "--pages", "math", "--no-crops", "--quiet", "--out", out2], quietEnv({ HARNESS_FONT_WAIT: "6000", HARNESS_LOAD_TIMEOUT: "5000" }));
     const prov2 = await provenanceOf(out2);
     const fonts2 = (prov2?.metrics?.faults ?? []).filter((x) => x.kind === "fonts"), files2 = prov2?.environment?.fonts?.files ?? [];
     const seconds2 = Math.round((Date.now() - started2) / 1000);
