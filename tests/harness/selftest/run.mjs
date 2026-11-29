@@ -598,7 +598,7 @@ async function unitChecks() {
 // style shows the header); a fixed box holding a surface stays for that surface's shot alone; an element two families
 // select, with a sticky element inside it that the content keeps; an element whose visible text is build-varying; a
 // family whose id is no path's; an element animated without end (animations disabled: drawn as it is without them); a
-// surface an ancestor caps (its crop the part shown); and the build_info page. Then a content root inside a sticky
+// surface an ancestor caps (its crop the part shown); one an ancestor clips whole (left out); and the build_info page. Then a content root inside a sticky
 // wrapper, a web font held back (no crop, one problem, quickly), a shot that times out (the reading's crops stop), and a
 // run whose crop budget is spent; and the path, the PNG size, the digest and the clearing of an earlier run's crops.
 const CROP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;font:16px sans-serif;background:#ffffff}
@@ -611,7 +611,8 @@ const CROP_PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>body{
 <div style="position:fixed;bottom:0;left:0;right:0;height:30px;background:#ff00ff;z-index:10">↑ Top, a bar fixed inside the content</div>
 <div style="position:fixed;top:300px;left:100px;width:100px;height:40px;z-index:5"><div class="c u-infixed" style="width:100px;background:#0000ff">a surface in a fixed box</div></div>
 <div class="c u-anim" style="animation:u-flash 1s infinite">animated without end</div>
-<div style="max-height:30px;overflow:hidden"><div class="c u-capped" style="height:200px">capped</div></div></main></body></html>`;
+<div style="max-height:30px;overflow:hidden"><div class="c u-capped" style="height:200px">capped</div></div>
+<div style="max-height:0;overflow:hidden"><div class="c u-gone">clipped whole</div></div></main></body></html>`;
 // a decoded PNG's pixels of one colour, to within 4 levels
 const pixels = (png, [r, g, b]) => { let n = 0; for (let i = 0; i < png.data.length; i += png.channels) if (Math.abs(png.data[i] - r) <= 4 && Math.abs(png.data[i + 1] - g) <= 4 && Math.abs(png.data[i + 2] - b) <= 4) n++; return n; };
 async function cropUnits(browser, eq) {
@@ -640,16 +641,16 @@ async function cropUnits(browser, eq) {
     await clearCrops(join(work, "none"));
     const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
     await page.setContent(CROP_PAGE);
-    const plan = await planOf(page, [["tall", ".u-tall"], ["first", ".u-shared"], ["vol", ".u-vol"], ["second", ".u-shared"], ["fold", ".u-fold"], ["Bad_Id", ".u-bad"], ["infixed", ".u-infixed"], ["anim", ".u-anim"], ["capped", ".u-capped"]]);
+    const plan = await planOf(page, [["tall", ".u-tall"], ["first", ".u-shared"], ["vol", ".u-vol"], ["second", ".u-shared"], ["fold", ".u-fold"], ["Bad_Id", ".u-bad"], ["infixed", ".u-infixed"], ["anim", ".u-anim"], ["capped", ".u-capped"], ["gone", ".u-gone"]]);
     const dir = join(work, "crops");
     const got = await cropReading(page, { plan, where, content: "#u-crop-root", dir });
     const crop = (f) => `${f}/u-desktop-light-1.png`;
-    eq("crops: one file per element (shared under the first family), a build-varying one left out, folded text not read, a refused family id, a capped surface's shown part",
+    eq("crops: one file per element (shared under the first family), a build-varying one left out, folded text not read, a refused family id, a capped surface's shown part, one clipped whole left out",
       { files: got.files.map((f) => f.path), rows: plan.map((p) => `${p.row.family} ${p.row.crop}`), excluded: got.excluded.map((x) => `${x.family} ${x.why}`), faults: got.faults.map((f) => `${f.family} ${/refused/.test(f.why)}`),
         clipped: got.files.filter((f) => f.shown).map((f) => `${f.path} ${f.box} ${f.shown}`) },
       { files: ["tall", "first", "fold", "infixed", "anim", "capped"].map(crop),
-        rows: ["tall", "first", "vol", "second", "fold", "Bad_Id", "infixed", "anim", "capped"].map((f) => `${f} ${{ vol: "", Bad_Id: "", second: crop("first") }[f] ?? crop(f)}`),
-        excluded: ["vol volatile: Wall time:"], faults: ["Bad_Id true"], clipped: [`${crop("capped")} 300x200 300x30`] });
+        rows: ["tall", "first", "vol", "second", "fold", "Bad_Id", "infixed", "anim", "capped", "gone"].map((f) => `${f} ${{ vol: "", Bad_Id: "", gone: "", second: crop("first") }[f] ?? crop(f)}`),
+        excluded: ["vol volatile: Wall time:", "gone clipped whole: its ancestors show none of it"], faults: ["Bad_Id true"], clipped: [`${crop("capped")} 300x200 300x30`] });
     // a crop not where it should be is a mismatch, never a crash
     const decoded = async (f, at = dir) => { try { return decodePng(await readFile(join(at, f))); } catch { return null; } };
     const tall = await readFile(join(dir, crop("tall"))).catch(() => null), tallPng = await decoded(crop("tall"));
