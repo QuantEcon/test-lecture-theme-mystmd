@@ -46,7 +46,8 @@ const profile = {
  * `.heading-text` where it writes one; a page title's number, "2. ", is plain text before it; each inline maths
  * element replaced by the TeX in KaTeX's annotation between U+E000 and U+E001), or the book's title
  * where the first page has no title of its own; `label`, the id at the surface's own label site, the surface itself
- * or, for a display, the block mystmd puts its label on (two levels up), with the `fn-` mystmd puts before a
+ * or, for a display, the block mystmd puts its label on (two levels up), or, for a table, the `figure.fig-table`
+ * myst-theme draws round a table directive and puts its label on (a pipe table has none), with the `fn-` mystmd puts before a
  * footnote's label dropped. The engine keeps a label only where it is an id `labelIds` gives one of the page's source
  * labels, so mystmd's generated ids (ten-character keys such as `rucnplfZ7R`, React's `:R55anop:`) never become keys.
  */
@@ -82,7 +83,7 @@ function sourceOf(e, root) {
       out.heading = maths(h).textContent;
     }
   } else if (e.matches('[aria-label="Book title"]')) out.heading = e.textContent;
-  const site = e.matches(".katex-display") ? e.parentElement?.parentElement : e;
+  const site = e.matches(".katex-display") ? e.parentElement?.parentElement : e.matches("table") ? (e.closest("figure.fig-table") ?? e) : e;
   if (site?.id) out.label = e.matches(".myst-footnotes-item") ? site.id.replace(/^fn-/, "") : site.id;
   return out;
 }

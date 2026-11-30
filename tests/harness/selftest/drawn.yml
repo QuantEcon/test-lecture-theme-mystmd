@@ -1,26 +1,34 @@
-# The self-test's drawn table: the format of ../drawn.yml, with eleven of its entries. Nine carry this site's real
+# The self-test's drawn table: the format of ../drawn.yml, with twelve of its entries. Ten carry this site's real
 # selector, so the fixtures in good/ and bad/ are counted, and measured, as the real pages are; `math-inline` is null,
 # as it is there, so the self-test sees a family that writes no rows; and `figure` is given a selector the browser
 # cannot parse, so its count is never taken: empty on every page, no metrics, and run.mjs exits 1. Between them, on
 # the fixtures:
 #   code-cell           good code-cells, four cells (the first has the theme's id-less toolbar block, which the
 #                       selector leaves out, and is wider inside than its box; the fourth's block is inside its
-#                       hide-cell fold, so drawn and not shown); bad code-cells, one, on a page with no body text
+#                       hide-cell fold, so drawn and not shown); bad code-cells, one, on a page with no body text; good
+#                       long-cells, four: one taller than every viewport under the chrome (a fixed header, a sticky bar,
+#                       a bar fixed inside the content), one timed by %%time (not cropped), one with no input, whose
+#                       outputs fill it, and one whose outputs a cap clips; build-info, one (not cropped)
 #   cell-output         good code-cells, the first cell's outputs container is empty (not counted), the second's
 #                       output is inside a closed dropdown (drawn, not shown), the third's shows no text (drawn 2,
-#                       shown 1: its metrics row is n 2)
+#                       shown 1: its metrics row is n 2); good long-cells, the timed cell's (not cropped), the one
+#                       that fills its block (the same box, a crop of its own), and the capped one (a 300 px box,
+#                       cropped to the 100 px its cap shows)
 #   tag-hide-cell       good code-cells, the fourth cell's fold, keyed by the code of the block it holds
 #   solution            {select, in, text}: good typography, the text filter keeps the solution's box and drops the
 #                       exercise's, and the solution sits on a translucent background, keyed by its label; bad
-#                       typography, one hidden by a style: drawn 1, shown 0
+#                       typography, one hidden by a style: drawn 1, shown 0; good long-cells, a dropdown
+#   solution-dropdown   good long-cells, the dropdown solution's own element: one crop, under solution, which both
+#                       families' rows name
 #   cite-parenthetical  good typography, the parenthetical citation (inside the solution) and not the narrative one;
 #                       it has no key, so it pairs by n
 #   math-display        good math, two displays as KaTeX renders them, keyed by the TeX in their annotations
 #   heading-h1          the page titles of good typography and code-cells and bad code-cells, and good intro's
-#                       book title, which stands for a first page's title
+#                       book title, which stands for a first page's title, and build-info's on both (not cropped)
 #   heading-h2          good typography, a heading whose two styles tie, and one with inline maths
 #   table               none on the fixtures: run.mjs's forced-fault run adds a bordered one
-# Every page where nothing matches is a row of 0; bad's missing page (long-cells) and its intro in dark, whose
+# None of build_info's surfaces is cropped, nor a surface whose visible text holds "Wall time:". Every page where
+# nothing matches is a row of 0; bad's missing page (long-cells) and its intro in dark, whose
 # scheme does not take effect, are empty. The counts are compared with expected-<site>-counts.csv, and the metrics
 # of every surface shown with expected-<site>-metrics.csv. The labels a key may take are selftest/labels.yml's.
 source:
@@ -39,6 +47,11 @@ families:
     selector:
       select: "article .myst-exercise"
       in: ".myst-exercise-header"
+      text: "^Solution\\b"
+  - id: solution-dropdown
+    selector:
+      select: "article details.myst-exercise"
+      in: "summary.myst-exercise-header"
       text: "^Solution\\b"
   - id: cite-parenthetical
     selector: "article span.cite-group.parenthetical"

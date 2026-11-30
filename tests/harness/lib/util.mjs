@@ -21,15 +21,28 @@ export function oneLine(s, max = 400) {
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
+// how long a page load waits for its `load` event: 60 s, or what HARNESS_LOAD_TIMEOUT sets (ms), where it is a finite
+// number of more than 0 and at most 600000 (the self-test shortens it for the run whose first load is held back);
+// anything else falls back to 60 s
+export function loadTimeout(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? ms : 60_000;
+}
+const LOAD_TIMEOUT = loadTimeout(process.env.HARNESS_LOAD_TIMEOUT);
+
 /**
  * Load `url`, once more after 3 s if the first try answers 5xx or fails to connect (the live sites have answered
- * 503 for a moment). Resolves to { ok, status, detail }; `ok` is a 2xx or 3xx final answer.
+ * 503 for a moment). Resolves to { ok, status, detail }; `ok` is a 2xx or 3xx final answer. `beforeRetry`, where
+ * given, is called just before the second try: the reading's own hook for what the first document left behind (its
+ * font requests, which will never settle and are no longer the reading's). Nothing else a page does (a navigation that
+ * leaves the document in place, a frame's navigation) calls it.
  */
-export async function load(page, url) {
+export async function load(page, url, { beforeRetry = null } = {}) {
   let last = "";
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const r = await page.goto(url, { waitUntil: "load", timeout: 60_000 });
+      if (attempt === 2) { try { await beforeRetry?.(); } catch {} }
+      const r = await page.goto(url, { waitUntil: "load", timeout: LOAD_TIMEOUT });
       const status = r ? r.status() : 0;
       if (status >= 500 && attempt === 1) { last = `answered ${status}`; await sleep(3000); continue; }
       return { ok: status > 0 && status < 400, status, detail: `${url} answered ${status}${attempt > 1 ? ` (second try; the first ${last})` : ""}` };

@@ -135,3 +135,21 @@ math,page,overflow,phone,light,pass,<= clientWidth
 math,page,error-marker,phone,dark,fail,2 maths left as raw TeX (never rendered; 0 rendered expression(s) on the page)
 math,page,console,phone,dark,pass,no console error
 math,page,overflow,phone,dark,pass,<= clientWidth
+build_info,page,error-marker,desktop,light,pass,none of: mjx-merror
+build_info,page,console,desktop,light,pass,no console error
+build_info,page,overflow,desktop,light,pass,<= clientWidth
+build_info,page,error-marker,desktop,dark,pass,none of: mjx-merror
+build_info,page,console,desktop,dark,pass,no console error
+build_info,page,overflow,desktop,dark,pass,<= clientWidth
+build_info,page,error-marker,tablet,light,pass,none of: mjx-merror
+build_info,page,console,tablet,light,pass,no console error
+build_info,page,overflow,tablet,light,pass,<= clientWidth
+build_info,page,error-marker,tablet,dark,pass,none of: mjx-merror
+build_info,page,console,tablet,dark,pass,no console error
+build_info,page,overflow,tablet,dark,pass,<= clientWidth
+build_info,page,error-marker,phone,light,pass,none of: mjx-merror
+build_info,page,console,phone,light,pass,no console error
+build_info,page,overflow,phone,light,pass,<= clientWidth
+build_info,page,error-marker,phone,dark,pass,none of: mjx-merror
+build_info,page,console,phone,dark,pass,no console error
+build_info,page,overflow,phone,dark,pass,<= clientWidth
