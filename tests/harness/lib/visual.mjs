@@ -352,14 +352,20 @@ export async function sourceLabels(dir, pages) {
 /** One row of metrics.csv, from a reading, a family, a surface, the page's body text and its source labels. */
 export function metricRow(where, family, s, body, labels) {
   const { source, fault, keyFault, el, ...m } = s;
+  const b = bodyColumns(body);
   return {
     page: where.page, family, viewport: where.viewport, scheme: where.scheme, n: s.n, key: keyOf(source, labels),
-    width: m.width ?? "", height: m.height ?? "", column: body?.column ?? "", overflow: m.overflow ?? "",
+    width: m.width ?? "", height: m.height ?? "", column: b.column, overflow: m.overflow ?? "",
     text: m.text ?? "", font_size: m.font_size ?? "", line_height: m.line_height ?? "",
-    body_font_size: body?.body_font_size ?? "", body_line_height: body?.body_line_height ?? "",
+    body_font_size: b.body_font_size, body_line_height: b.body_line_height,
     colour: m.colour ?? "", background: m.background ?? "", contrast: m.contrast ?? "",
     crop: "", sha256: "",
   };
+}
+
+/** The columns a metrics row takes from the page's body text (bodyText's result, or null where it was not read). */
+export function bodyColumns(body) {
+  return { column: body?.column ?? "", body_font_size: body?.body_font_size ?? "", body_line_height: body?.body_line_height ?? "" };
 }
 
 const countKey = (r) => [r.page, r.family, r.viewport, r.scheme].join("|");
@@ -497,8 +503,9 @@ const CROP_HIDE = "data-harness-hide";
 export const CROP_STYLE = `[${CROP_HIDE}], [${CROP_HIDE}] * { visibility: hidden !important; }`;
 // The shots' limits. Playwright waits for the page's fonts before every shot, so a web font still loading 1.5 s after
 // the reading's fonts wait skips the reading's crops (else each shot would wait out its 15 s); a shot that times out
-// stops the reading's; a reading's crops stop at 300 s; and the run's at its deadline (cropBudget). So a run always
-// finishes, uploads and deploys well inside the job's 45 minutes.
+// stops the reading's; a reading's crops stop at 300 s; and the run's at its crop budget (cropBudget). These keep the
+// crops' own time down; what keeps the whole run inside the job's 45 minutes is each reading's time limit and the
+// run's (engine.mjs's timeLimits), which also cover a page or browser that stops answering in the crops.
 const SHOT_TIMEOUT = 15_000;
 const FONTS_GRACE = 1_500;
 const READING_BUDGET = 300_000;

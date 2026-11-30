@@ -39,8 +39,10 @@ jobs:
     # between passes (QuantEcon/project-theme-parity#80, decision 5); provenance.json records the image each run had,
     # and the fonts the measured text rendered with, since font packages can still move within one label
     runs-on: ubuntu-26.04
-    # the crops stop at the run's crop budget, 15 minutes from its start (run.mjs, HARNESS_CROP_BUDGET), and skip a
-    # reading whose web fonts are still loading, so a run finishes, uploads and deploys well inside this limit
+    # the rendered checks end within their run's time limit, 25 minutes from their start (HARNESS_RUN_LIMIT), each
+    # reading within its own (6 minutes, HARNESS_READING_LIMIT), with a crashed or stuck browser relaunched; with about
+    # 3 minutes to set up, the self-test (7 on the mystmd corpus, 12 allowed) and a minute to settle, write and upload,
+    # the job ends inside this limit, with the rows uploaded, whatever a page does
     timeout-minutes: 45
     permissions:
       contents: read
