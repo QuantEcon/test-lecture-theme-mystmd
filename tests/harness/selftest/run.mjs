@@ -1138,10 +1138,10 @@ const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".
 //   E, a browser that stops answering, one reading at a time, the limit 15 s: at phone in light, every process of the
 // browser stopped (SIGSTOP) when the first family is counted. The reading given up at its limit, its context not
 // closed; the browser relaunched, so phone in dark runs as on the good site; exit 1.
-//   F, the run's limit, one reading at a time, the readings' limit 10 s and the run's 15 s: every long_cells reading
-// held once loaded. Each is given up (at its limit or the run's) or not started, at least one not started, its checks
-// `error` rows naming the run's limit and its counts not taken; the features run; exit 1, within the run's limit and
-// the closes after it.
+//   F, the run's limit, one reading at a time, the readings' limit 60 s and the run's 20 s: every long_cells reading
+// held once loaded. The first is given up at the run's limit, which comes before its own (its limit cut to what is
+// left of the run's), at the deadline; the rest are not started, their checks `error` rows naming the run's limit and
+// their counts not taken; the features run; exit 1, within the run's limit and the closes after it.
 const LIMIT_HOLD = (base, hook = "poll") => `(() => { const x = new XMLHttpRequest(); x.open("GET", ${JSON.stringify(base)} + ${JSON.stringify(hook === "poll" ? "poll" : `__selftest/${hook}`)}, false); try { x.send(); } catch {} })()`;
 const LIMIT_AT = { phone: "innerWidth < 500", tablet: "innerWidth >= 500 && innerWidth < 1000", dark: '(localStorage.getItem("setContrast") === "1" || matchMedia("(prefers-color-scheme: dark)").matches)' };
 const firstCount = (when, hold) => `{ const cv = Element.prototype.checkVisibility; Element.prototype.checkVisibility = function (o) { if (${when}) ${hold}; return cv.call(this, o); }; }`;
@@ -1159,7 +1159,7 @@ if (${tablet} && !${dark}) { const set = Element.prototype.setAttribute; Element
 if (${tablet} && ${dark}) { let shots = 0; new MutationObserver((ms) => { for (const m of ms) for (const x of m.addedNodes) if (x.nodeName === "STYLE" && x.textContent.includes("data-harness-hide") && ++shots >= 2) ${hold}; }).observe(document, { childList: true, subtree: true }); }` } },
     D: { env: {}, jobs: 1, traps: { long_cells: `${firstCount(tablet, LIMIT_HOLD(base, "kill"))}\n${firstCount(phone, LIMIT_HOLD(base, "crash"))}` } },
     E: { env: { HARNESS_READING_LIMIT: "15000" }, jobs: 1, traps: { long_cells: firstCount(`${phone} && !${dark}`, LIMIT_HOLD(base, "stop")) } },
-    F: { env: { HARNESS_READING_LIMIT: "10000", HARNESS_RUN_LIMIT: "15000" }, jobs: 1, traps: { long_cells: `addEventListener("load", () => setTimeout(() => ${hold}, 0));` } },
+    F: { env: { HARNESS_READING_LIMIT: "60000", HARNESS_RUN_LIMIT: "20000" }, jobs: 1, traps: { long_cells: `addEventListener("load", () => setTimeout(() => ${hold}, 0));` } },
   };
 };
 /** The processes below `root` (a run.mjs), each { pid, cmd }. */
@@ -1309,14 +1309,16 @@ async function limitCheck(goodDir, base) {
       } else if (name === "F") {
         exit(1);
         const all = ["desktop", "tablet", "phone"].flatMap((v) => ["light", "dark"].map((sc) => `${v} ${sc}`));
-        const settledAll = all.every((x) => given.some((g) => page(g) && reading(g) === x && /limit$/.test(g.cause)) !== notStarted.some((n) => page(n) && reading(n) === x));
+        const settledAll = all.every((x) => given.some((g) => page(g) && reading(g) === x && g.cause === "run limit") !== notStarted.some((n) => page(n) && reading(n) === x));
+        const cut = given.filter(page);
         const unstarted = notStarted.filter(page);
         const unstartedRows = rows.filter((x) => x.family === "page" && unstarted.some((n) => reading(n) === reading(x)));
         if (!settledAll || !unstarted.length || unstartedRows.length !== unstarted.length * 3 || unstartedRows.some((x) => x.result !== "error" || !/HARNESS_RUN_LIMIT/.test(x.detail))
           || unstarted.some((n) => JSON.stringify(uncountedAt((u) => page(u) && reading(u) === reading(n)).map((u) => u.family)) !== "[null]")
-          || rows.filter((x) => x.family === "header-title").some((x) => x.result === "error") || seconds > 15 + 60
+          || rows.filter((x) => x.family === "header-title").some((x) => x.result === "error") || seconds > 20 + 60
+          || JSON.stringify(cut.map((g) => `${reading(g)} ${g.cause} ${/^the run reached its 20 s time limit \(HARNESS_RUN_LIMIT\) while this reading was settling its page$/.test(g.why)}`)) !== '["desktop light run limit true"]'
           || !prov?.run_limit?.deadline || given.some((g) => Date.parse(g.at) > Date.parse(prov.run_limit.deadline) + 2000))
-          said(`expected every long_cells reading given up or not started, at least one not started (its checks errors naming the run's limit, its counts not taken), the features run, no reading given up past the run's deadline, and the run over within its limit and the closes, got ${JSON.stringify({ given: steps, at: given.map((g) => g.at), deadline: prov?.run_limit?.deadline, notStarted: unstarted.map(reading), seconds })}`);
+          said(`expected the first long_cells reading given up at the run's limit (before its own) at the deadline, the rest not started (their checks errors naming the run's limit, their counts not taken), the features run, and the run over within its limit and the closes, got ${JSON.stringify({ given: steps, at: given.map((g) => g.at), deadline: prov?.run_limit?.deadline, notStarted: unstarted.map(reading), seconds })}`);
       }
     }
   } finally {
