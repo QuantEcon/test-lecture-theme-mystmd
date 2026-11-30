@@ -567,8 +567,16 @@ function browsers(launch) {
   return {
     all, relaunches,
     first: () => start(null),
-    /** The browser for a reading about to start, or null (broken: why). */
-    async get() { await pending; return broken ? null : current; },
+    /** The browser for a reading about to start, or null (broken: why); while a relaunch is under way, its browser. */
+    async get() {
+      for (;;) {
+        const waited = pending;
+        await waited;
+        if (broken) return null;
+        if (current) return current;
+        if (pending === waited) return null; // no browser and none coming: cannot happen, but never wait for ever
+      }
+    },
     get broken() { return broken; },
     /** After a reading on `b`: relaunch, where it says so. */
     async after(b, givenUp) {
@@ -619,7 +627,7 @@ export async function runChecks({ theme, table, drawn = null, site, order, pages
     const left = deadline - Date.now();
     const browser = left > 0 ? await b.get() : null;
     if (left <= 0 || !browser) {
-      const why = left <= 0 ? `not run: the run had reached its ${RUN_LIMIT / 1000} s time limit (HARNESS_RUN_LIMIT) before this reading began` : `not run: ${b.broken}`;
+      const why = left <= 0 ? `not run: the run had reached its ${RUN_LIMIT / 1000} s time limit (HARNESS_RUN_LIMIT) before this reading began` : `not run: ${b.broken ?? "no browser was available"}`;
       notStarted.push({ ...who, why });
       const result = unstarted(why);
       onTask(what, result.rows ?? result, { why });
