@@ -27,7 +27,10 @@
 // and so the counts and metrics, on those pages only; the behaviours still read the whole site's order), --no-pages
 // (no page-wide checks, and so no counts or metrics), --quiet.
 // HARNESS_CHROMIUM=<path> runs another Chromium build than the one Playwright installed. HARNESS_CROP_BUDGET=<ms> sets the
-// run's crop budget (15 minutes): past it, from the run's start, no crop is taken.
+// run's crop budget (15 minutes): past it, from the run's start, no crop is taken. HARNESS_READING_LIMIT=<ms> sets each
+// reading's time limit (6 minutes): a reading past it is given up, keeps what it had done, and the run goes on, so a page
+// that stops answering never holds the run (a check it had not run is an error row, exit 1; a count it had not taken an
+// empty count, exit 1; metrics and crops it had not taken a metrics or crop problem, a warning).
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -37,7 +40,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { toCsv, toCountsCsv, toMetricsCsv, sanitiseMetricRows, CHECKS, RESULTS, SCHEMES } from "./lib/csv.mjs";
-import { runChecks } from "./lib/engine.mjs";
+import { readingLimit, runChecks } from "./lib/engine.mjs";
 import { CROP_SHOT, CROP_STYLE, KEY_KINDS, KEY_RULES, VOLATILE, clearCrops, cropBudget, cropDigest, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
 import YAML from "yaml";
 import { readDrawn, readTable } from "./lib/table.mjs";
@@ -86,7 +89,7 @@ function git(...args) {
 /** The build's own record of what built it: the repository commit its build_info page prints. */
 async function buildInfoCommit(url) {
   try {
-    const r = await fetch(url);
+    const r = await fetch(url, { signal: AbortSignal.timeout(30_000) });
     if (!r.ok) return { url, status: r.status };
     const text = (await r.text()).replace(/<[^>]+>/g, " ");
     const m = text.match(/\bcommit\s+([0-9a-f]{7,40})\s+\((\d{4}-\d{2}-\d{2})\)/);
@@ -192,11 +195,13 @@ async function main() {
 
   const started = new Date();
   let done = 0;
-  const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, browserVersion } = await runChecks({
+  const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, atLimit, browserVersion } = await runChecks({
     theme, table, drawn: counting ? drawn : null, site, order, pages, jobs: o.jobs, only: o.only, pageChecks: o.pageChecks, metrics: measuring, labels,
     crops: cropping ? { dir: cropDir, deadline: Date.now() + budget } : null,
-    onTask: (what, r) => { done++; if (!o.quiet) console.error(`[${done}] ${what}: ${r.map((x) => `${x.check} ${x.result}`).join(", ")}`); },
+    // a reading given up at its time limit says so, and where it was, on its line
+    onTask: (what, r, limit) => { done++; if (!o.quiet) console.error(`[${done}] ${what}: ${r.map((x) => `${x.check} ${x.result}`).join(", ")}${limit ? ` (given up: ${limit.why}${limit.closed ? "" : "; its browser context did not close"})` : ""}`); },
   });
+  const limitSeconds = readingLimit(process.env.HARNESS_READING_LIMIT) / 1000;
   const buildInfo = await buildInfoCommit(site.url + theme.pagePath(theme.buildInfoPage));
   await server?.close();
 
@@ -328,6 +333,13 @@ async function main() {
     finished: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
     checks: CHECKS,
     results: RESULTS,
+    // each reading's time limit, and the readings given up at it: each with the step it was in, and whether its
+    // browser context closed
+    reading_limit: {
+      seconds: limitSeconds,
+      rule: `a reading (a feature in one scheme, a page at one viewport in one scheme) is given up after ${limitSeconds} s (HARNESS_READING_LIMIT), keeping what it had done: a check it had not run is an error row, a count it had not taken an empty count (with drawn.uncounted's entry), and, where it had counted any, the fonts and crops it had not taken a metrics and a crop problem`,
+      at_limit: atLimit,
+    },
     rows: rows.length,
     outputs: ["rendered.csv", ...(counting ? ["counts.csv"] : []), ...(measuring ? ["metrics.csv"] : []), ...(crops?.files.length ? ["crops/"] : [])],
   };
@@ -358,8 +370,14 @@ async function main() {
   const lines = ["| check | " + RESULTS.join(" | ") + " |", "| --- |" + RESULTS.map(() => " ---: |").join("")];
   for (const c of CHECKS) if (tally[c]) lines.push(`| ${c} | ${RESULTS.map((r) => tally[c][r] ?? 0).join(" | ")} |`);
   const errors = rows.filter((r) => r.result === "error");
-  // a selector that threw is a harness fault, as an error row is; a page not loaded already gave its error rows
-  const threw = uncounted.filter((u) => u.family);
+  // a selector that threw is a harness fault, as an error row is; a page not loaded already gave its error rows; a
+  // family a reading had not counted by its time limit is a count not taken too
+  const limitedAt = new Set(atLimit.map((x) => `${x.page}|${x.viewport}|${x.scheme}`));
+  const notTakenCounts = uncounted.filter((u) => u.family);
+  const threw = notTakenCounts.filter((u) => !limitedAt.has(`${u.page}|${u.viewport}|${u.scheme}`));
+  const limitLines = atLimit.length
+    ? [`${atLimit.length} reading(s) given up at their ${limitSeconds} s time limit (HARNESS_READING_LIMIT), each keeping what it had done:`, ...atLimit.map((x) => `- ${x.family === "page" ? x.page : `${x.family} (on ${x.page})`} ${x.viewport} ${x.scheme}: while ${x.step}${x.closed ? "" : "; its browser context did not close"}`)]
+    : [`No reading reached its ${limitSeconds} s time limit.`];
   const countLines = counting ? countsSummary(counts, uncounted, drawn, pages) : [`No counts taken (${o.noDrawn ? "--no-drawn" : "--no-pages"}): no counts.csv.`];
   let metricLines;
   try {
@@ -374,6 +392,7 @@ async function main() {
     ...(errors.length ? [`${errors.length} check(s) could not run:`, ...errors.map((r) => `- ${r.page} ${r.family} ${r.check} ${r.viewport} ${r.scheme}: ${r.detail}`)] : ["Every check ran."]),
     "", ...countLines,
     ...(threw.length ? [`${threw.length} count(s) could not be taken, the selector threw:`, ...threw.map((u) => `- ${u.page} ${u.family} ${u.viewport} ${u.scheme}: ${u.why}`)] : []),
+    "", ...limitLines,
     "", ...metricLines, "", ...cropLines, ...(digestLines.length ? ["", ...digestLines] : [])].join("\n");
   console.log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) await writeFile(process.env.GITHUB_STEP_SUMMARY, `### Rendered checks\n\n${summary}\n`, { flag: "a" });
@@ -391,7 +410,9 @@ async function main() {
   if (process.env.GITHUB_ACTIONS === "true") console.log(`::notice title=Element crops::${escape(cropLines.join("\n").slice(0, 4000))}`);
   if (process.env.GITHUB_ACTIONS === "true" && digestLines.length) console.log(`::notice title=Crop digests::${escape(digestLines.join("\n").slice(0, 4000))}`);
   if (process.env.GITHUB_ACTIONS === "true" && cropFaults.length) console.log(`::warning title=Crop problems::${escape([`${cropFaults.length} problem(s) with the crops:`, ...cropFaults.slice(0, 20).map(faultWords)].join("\n").slice(0, 4000))}`);
-  return errors.length || threw.length ? 1 : 0;
+  // the readings given up at their time limit, as a warning of their own: where each was is what finds the call
+  if (process.env.GITHUB_ACTIONS === "true" && atLimit.length) console.log(`::warning title=Readings at their time limit::${escape(limitLines.join("\n").slice(0, 4000))}`);
+  return errors.length || notTakenCounts.length ? 1 : 0;
 }
 
 /** A problem with the metrics or the crops, in words. */

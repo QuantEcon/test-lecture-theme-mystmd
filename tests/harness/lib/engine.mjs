@@ -11,7 +11,7 @@
 import { createHash } from "node:crypto";
 import { chromium } from "@playwright/test";
 import { SCHEMES } from "./csv.mjs";
-import { PAGE_VIEWPORTS, VIEWPORTS, SiteFault, countDrawn, countParts, describeCounts, fetchUrl, load, oneLine, partsOf, withTimeout } from "./util.mjs";
+import { PAGE_VIEWPORTS, VIEWPORTS, SiteFault, countDrawn, countParts, describeCounts, fetchUrl, load, oneLine, partsOf, sleep, withTimeout } from "./util.mjs";
 import { bodyText, cropReading, fontFile, labelSites, mathsEngines, measureDrawn, metricRow, renderedFonts } from "./visual.mjs";
 
 const HYDRATION = /hydrat|did not match|server rendered HTML|Minified React error #(418|419|421|422|423|425)/i;
@@ -23,6 +23,46 @@ export function fontWait(value) {
   return Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? ms : 15_000;
 }
 const FONT_WAIT = fontWait(process.env.HARNESS_FONT_WAIT);
+
+// how long one reading may take, from opening its browser context to closing it (a site feature in one scheme, or a
+// page at one viewport in one scheme): 6 minutes, or what HARNESS_READING_LIMIT sets (ms), where it is a finite number
+// of more than 0 and at most 2700000 (45 minutes, the job's limit; the self-test sets 30 s); anything else falls back
+// to 6 minutes. A Playwright evaluation has no time limit of its own, so a page that stops answering would hold its
+// reading, and the run, until the job is cancelled: at its limit a reading is given up, keeps what it had done, and
+// the run goes on (featureAtLimit, pageAtLimit)
+export function readingLimit(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 && ms <= 2_700_000 ? ms : 360_000;
+}
+const READING_LIMIT = readingLimit(process.env.HARNESS_READING_LIMIT);
+// how long closing a browser context, or the browser, may take: one that does not close in it is left to the process's
+// exit, so a browser that stops answering never holds a reading or the run
+const CLOSE_LIMIT = 10_000;
+/** Close a browser context or the browser, waiting CLOSE_LIMIT ms at most: true when it closed (or threw), false when not. */
+const closeWithin = (target) => Promise.race([target.close().then(() => true, () => true), sleep(CLOSE_LIMIT).then(() => false)]);
+const AT_LIMIT = Symbol("at its limit");
+
+/**
+ * Run one reading, `body(state)`, for READING_LIMIT ms at most. Its result; or, past the limit, `atLimit(state, why)`,
+ * made from what `state` holds then (the step the reading was in, and what it had done), after which the reading's
+ * browser context is closed (CLOSE_LIMIT ms at most). The reading itself is abandoned: `state.signal.aborted` tells it
+ * so, and what it does after is never read. Resolves to { result, limit }, `limit` null or { step, why, closed }.
+ */
+async function limited(body, atLimit) {
+  const state = { step: "opening its browser context", ctx: null, signal: { aborted: false } };
+  let timer, out;
+  const work = body(state);
+  try { out = await Promise.race([work, new Promise((r) => { timer = setTimeout(() => r(AT_LIMIT), READING_LIMIT); })]); }
+  finally { clearTimeout(timer); }
+  if (out !== AT_LIMIT) return { result: out, limit: null };
+  state.signal.aborted = true;
+  work.catch(() => {});
+  const step = state.step;
+  const why = `the reading did not finish in ${READING_LIMIT / 1000} s, its time limit (HARNESS_READING_LIMIT), while ${step}`;
+  const result = atLimit(state, why);
+  const closed = state.ctx ? await closeWithin(state.ctx) : true;
+  return { result, limit: { step, why, closed } };
+}
 
 /** Does every promise in `list` settle within `ms`? */
 async function within(list, ms) {
@@ -98,22 +138,31 @@ function notTaken(drawn, where, why) {
   };
 }
 
-async function featureTask(browser, run, f, scheme) {
+const featureChecks = (f) => (f.behaviour ? ["present", "behaviour"] : ["present"]);
+
+// A site feature's checks on its page in one scheme: its rows, `present` and (with a behaviour) `behaviour`. `state`
+// (limited's) holds the step the reading is in and the rows it has made, for a reading given up at its time limit.
+async function featureTask(browser, run, f, scheme, state = { signal: {} }) {
   const { theme, site } = run;
   const base = { page: f.page, family: f.id, viewport: f.viewport, scheme };
-  const checks = f.behaviour ? ["present", "behaviour"] : ["present"];
+  const checks = featureChecks(f);
   const ctx = await newContext(browser, theme, f.viewport, scheme, site.origin);
+  state.ctx = ctx;
   try {
+    state.step = "loading its page";
     const page = await ctx.newPage();
     const w = watch(page);
     const url = site.url + theme.pagePath(f.page);
     const nav = await load(page, url);
     if (!nav.ok) return rowsOf(base, checks, "error", `the page did not load: ${nav.detail}`);
+    state.step = "settling its page";
     await theme.settle(page);
+    state.step = "checking its colour scheme";
     const sch = await theme.verifyScheme(page, scheme);
     if (!sch.ok) return rowsOf(base, checks, "error", `the ${scheme} scheme did not take effect: ${sch.detail}`);
-    const rows = [];
+    const rows = state.rows = [];
     let counts = null;
+    state.step = "checking the feature is present";
     if (f.locator == null) rows.push({ ...base, check: "present", result: "none", detail: "no locator: this site has no counterpart (null in the locator table)" });
     else {
       try {
@@ -148,6 +197,7 @@ async function featureTask(browser, run, f, scheme) {
         reload: async (target = page.url()) => { const n = await load(page, target); if (!n.ok) throw new Error(n.detail); await theme.settle(page); },
       };
       try {
+        state.step = "exercising the feature's behaviour";
         res = await withTimeout(120_000, () => impl(c), "the behaviour");
         if (!res || !["pass", "fail", "skip", "error"].includes(res.result)) throw new Error(`the behaviour gave no result (${JSON.stringify(res)})`);
       } catch (e) {
@@ -158,8 +208,17 @@ async function featureTask(browser, run, f, scheme) {
     rows.push({ ...base, check: "behaviour", result: res.result, detail: oneLine(res.detail, 600) });
     return rows;
   } finally {
-    await ctx.close().catch(() => {});
+    state.step = "closing its browser context";
+    await closeWithin(ctx);
   }
+}
+
+/** A feature reading given up at its time limit: its rows made, and an `error` row for each check it had not run. */
+function featureAtLimit(f, scheme, state, why) {
+  const base = { page: f.page, family: f.id, viewport: f.viewport, scheme };
+  const rows = (state.rows ?? []).map((r) => ({ ...r }));
+  for (const check of featureChecks(f)) if (!rows.some((r) => r.check === check)) rows.push({ ...base, check, result: "error", detail: `${why}, so this check had not run` });
+  return rows;
 }
 
 // The page-wide checks on one page at one reading, then the drawn counts in the same load, and with them, when
@@ -174,13 +233,18 @@ async function featureTask(browser, run, f, scheme) {
 // bytes) and those its frames loaded, and the maths engines, for provenance's environment. With `run.crops`, last, each
 // shown surface's crop (visual.mjs's cropReading, which fills its rows' `crop` and `sha256`): `crops` is the reading's
 // { files, excluded, faults, ms }, its problems a kind of their own (`crop`), never a throw and never a failed run.
-async function pageTask(browser, run, stem, viewport, scheme) {
+// `state` (limited's) holds the step the reading is in and what it has made, for a reading given up at its time limit
+// (pageAtLimit): its rows, counts, uncounted, metrics, faults, fonts and crops as they stand.
+const PAGE_CHECKS = ["error-marker", "console", "overflow"];
+async function pageTask(browser, run, stem, viewport, scheme, state = { signal: {} }) {
   const { theme, site, drawn } = run;
   const base = { page: stem, family: "page", viewport, scheme };
   const where = { page: stem, viewport, scheme };
-  const checks = ["error-marker", "console", "overflow"];
+  const checks = PAGE_CHECKS;
   const ctx = await newContext(browser, theme, viewport, scheme, site.origin);
+  state.ctx = ctx;
   try {
+    state.step = "loading its page";
     const page = await ctx.newPage();
     const w = watch(page);
     // the font files the page loads, each with a hash of its bytes. A redirect is no font file (the answer it leads to
@@ -251,15 +315,18 @@ async function pageTask(browser, run, stem, viewport, scheme) {
       const why = `the page did not load: ${nav.detail}`;
       return { rows: rowsOf(base, checks, "error", why), ...notTaken(drawn, where, why) };
     }
+    state.step = "settling its page";
     await theme.settle(page);
     const snap = w.snapshot();
+    state.step = "checking its colour scheme";
     const sch = await theme.verifyScheme(page, scheme);
     if (!sch.ok) {
       const why = `the ${scheme} scheme did not take effect: ${sch.detail}`;
       return { rows: rowsOf(base, checks, "error", why), ...notTaken(drawn, where, why) };
     }
-    const rows = [];
+    const rows = state.rows = [];
     try {
+      state.step = "checking the error markers";
       const m = await theme.errorMarkers(page);
       rows.push({ ...base, check: "error-marker", result: m.count ? "fail" : "pass", detail: m.count ? oneLine(m.detail, 600) : `none of: ${theme.markerNames}` });
     } catch (e) {
@@ -271,6 +338,7 @@ async function pageTask(browser, run, stem, viewport, scheme) {
       detail: problems.length ? oneLine(`${problems.length} on load: ${problems.slice(0, 4).map((p) => oneLine(p, 180)).join(" | ")}${problems.length > 4 ? " | …" : ""}`, 900) : "no console error, hydration warning or uncaught error on load",
     });
     try {
+      state.step = "checking the overflow";
       const o = await page.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth }));
       rows.push({ ...base, check: "overflow", result: o.sw > o.cw ? "fail" : "pass", detail: `scrollWidth ${o.sw} ${o.sw > o.cw ? ">" : "<="} clientWidth ${o.cw}` });
     } catch (e) {
@@ -278,13 +346,15 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     }
     // the drawn counts: after settling, the scheme check and the error markers, in this load; one evaluation per
     // family, which with the metrics also measures every surface it counts as shown, so the two always agree
-    const counts = [], uncounted = [], metrics = [], faults = [], plan = [];
+    const counts = state.counts = [], uncounted = state.uncounted = [], metrics = state.metrics = [], faults = state.faults = [], plan = [];
     let body = null;
     if (run.metrics && drawn) {
+      state.step = "reading the body text";
       try { body = await bodyText(page, theme); } catch (e) { faults.push({ ...where, kind: "body text", family: null, n: null, why: `the body text could not be read: ${oneLine(e.message, 200)}` }); }
     }
     const labels = labelSites(run.labels?.[stem] ?? [], theme.labelIds);
     for (const f of drawn?.counted ?? []) {
+      state.step = `counting ${f.id}`;
       try {
         let c = null, measureError = null;
         if (run.metrics) { try { c = await measureDrawn(page, f.selector, theme); } catch (e) { measureError = e; } }
@@ -307,6 +377,7 @@ async function pageTask(browser, run, stem, viewport, scheme) {
     // engines: each that cannot be read is a fonts problem, as the fingerprint is then incomplete
     let fonts = null;
     if (run.metrics && drawn) {
+      state.step = "reading the fonts";
       const font = (why) => faults.push({ ...where, kind: "fonts", family: null, n: null, why });
       // the main frame's font requests, and their answers' bytes, waited for against one deadline, again while more
       // come in (with 250 ms, after each round, for a request the last answer led to: a font asked for when another
@@ -322,17 +393,63 @@ async function pageTask(browser, run, stem, viewport, scheme) {
       try { fonts.rendered = [...await renderedFonts(page)]; } catch (e) { fonts.error = oneLine(e.message, 200); }
       try { fonts.engines = await mathsEngines(page); } catch (e) { fonts.error ??= oneLine(e.message, 200); }
       if (fonts.error) font(`the fonts the text rendered with, or the maths engines, could not be read: ${fonts.error}`);
+      state.fonts = fonts;
     }
     // the crops: after the counts, the metrics and the fonts, in this load (D19, decisions 3, 6 and 7)
     let crops = null;
     if (run.crops) {
-      try { crops = await cropReading(page, { plan, where, content: theme.content, dir: run.crops.dir, deadline: run.crops.deadline ?? Infinity, buildInfo: stem === theme.buildInfoPage }); }
+      state.step = "taking the crops";
+      try { crops = await cropReading(page, { plan, where, content: theme.content, dir: run.crops.dir, deadline: run.crops.deadline ?? Infinity, buildInfo: stem === theme.buildInfoPage, signal: state.signal }); }
       catch (e) { crops = { files: [], excluded: [], faults: [{ ...where, kind: "crop", family: null, n: null, why: `the reading's crops could not be taken: ${oneLine(e.message, 200)}` }], ms: 0 }; }
+      state.crops = crops;
     }
     return { rows, counts, uncounted, metrics, faults, fonts, crops };
   } finally {
-    await ctx.close().catch(() => {});
+    state.step = "closing its browser context";
+    await closeWithin(ctx);
   }
+}
+
+/**
+ * A page reading given up at its time limit, settled by the step it was in. What it had made is kept: its rows, its
+ * counts and their metrics rows, its problems, its fonts and the crops it had written. A check it had not run is an
+ * `error` row naming the limit, as a check that could not run is (the run exits 1); a family it had not counted is an
+ * empty count, with an `uncounted` entry (the whole reading's, family null, where it had counted none; else each
+ * family's), as a count that could not be taken is (exit 1). Where it had counted any, the fonts it had not read are a
+ * `fonts` problem, and the crops it had not taken a `crop` problem: warnings, by the owner's ruling ("Warn, don't
+ * fail"), never a failed run.
+ */
+function pageAtLimit(run, stem, viewport, scheme, state, why) {
+  const { drawn } = run;
+  const base = { page: stem, family: "page", viewport, scheme };
+  const where = { page: stem, viewport, scheme };
+  const rows = (state.rows ?? []).map((r) => ({ ...r }));
+  for (const check of PAGE_CHECKS) if (!rows.some((r) => r.check === check)) rows.push({ ...base, check, result: "error", detail: `${why}, so this check had not run` });
+  const counts = (state.counts ?? []).map((c) => ({ ...c }));
+  const uncounted = (state.uncounted ?? []).map((u) => ({ ...u }));
+  const metrics = (state.metrics ?? []).map((m) => ({ ...m }));
+  const faults = (state.faults ?? []).map((f) => ({ ...f }));
+  const counted = new Set(counts.map((c) => c.family));
+  if (drawn) {
+    const rest = drawn.counted.filter((f) => !counted.has(f.id));
+    for (const f of rest) counts.push({ ...where, family: f.id, drawn: "", shown: "" });
+    if (rest.length && !counted.size) uncounted.push({ ...where, family: null, why });
+    else for (const f of rest) uncounted.push({ ...where, family: f.id, why });
+  }
+  const measured = run.metrics && drawn && counted.size > 0;
+  const fonts = state.fonts ?? null;
+  if (measured && !fonts) faults.push({ ...where, kind: "fonts", family: null, n: null, why: `${why}, so the fonts its text rendered with were not read` });
+  let crops = null;
+  if (run.crops && measured) {
+    const done = state.crops ?? state.signal.out ?? null;
+    crops = {
+      files: (done?.files ?? []).map((x) => ({ ...x })),
+      excluded: (done?.excluded ?? []).map((x) => ({ ...x })),
+      faults: [...(done?.faults ?? []).map((x) => ({ ...x })), ...(state.crops ? [] : [{ ...where, kind: "crop", family: null, n: null, why: `${why}, so ${done ? "the surfaces it had not yet cropped are not" : "none of its surfaces is cropped"}` }])],
+      ms: done?.ms ?? 0,
+    };
+  }
+  return { rows, counts, uncounted, metrics, faults, fonts, crops };
 }
 
 async function pool(tasks, jobs) {
@@ -370,15 +487,26 @@ export async function runChecks({ theme, table, drawn = null, site, order, pages
   site = { ...site, pages: order };
   const run = { theme, site, drawn, metrics: metrics && !!drawn, labels };
   run.crops = run.metrics && crops?.dir ? crops : null;
+  const atLimit = [];
   try {
     const tasks = [];
     for (const f of table.features) {
       if (only && !only.has(f.id)) continue;
-      for (const scheme of SCHEMES) tasks.push(async () => { const rows = await featureTask(browser, run, f, scheme); onTask(`${f.id} ${scheme}`, rows); return { rows }; });
+      for (const scheme of SCHEMES) tasks.push(async () => {
+        const { result: rows, limit } = await limited((state) => featureTask(browser, run, f, scheme, state), (state, why) => featureAtLimit(f, scheme, state, why));
+        if (limit) atLimit.push({ page: f.page, family: f.id, viewport: f.viewport, scheme, step: limit.step, closed: limit.closed });
+        onTask(`${f.id} ${scheme}`, rows, limit);
+        return { rows };
+      });
     }
     if (pageChecks) {
       for (const stem of pages) for (const viewport of PAGE_VIEWPORTS) for (const scheme of SCHEMES) {
-        tasks.push(async () => { const r = await pageTask(browser, run, stem, viewport, scheme); onTask(`${stem} ${viewport} ${scheme}`, r.rows); return r; });
+        tasks.push(async () => {
+          const { result: r, limit } = await limited((state) => pageTask(browser, run, stem, viewport, scheme, state), (state, why) => pageAtLimit(run, stem, viewport, scheme, state, why));
+          if (limit) atLimit.push({ page: stem, family: "page", viewport, scheme, step: limit.step, closed: limit.closed });
+          onTask(`${stem} ${viewport} ${scheme}`, r.rows, limit);
+          return r;
+        });
       }
     }
     const done = await pool(tasks, jobs);
@@ -390,9 +518,11 @@ export async function runChecks({ theme, table, drawn = null, site, order, pages
       faults: done.flatMap((r) => r.faults ?? []),
       fonts: run.metrics ? done.map((r) => r.fonts).filter(Boolean) : null,
       crops: run.crops ? done.map((r) => r.crops).filter(Boolean) : null,
+      atLimit,
+      readingLimit: READING_LIMIT,
       browserVersion: browser.version(),
     };
   } finally {
-    await browser.close().catch(() => {});
+    await closeWithin(browser);
   }
 }

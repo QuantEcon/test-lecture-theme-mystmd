@@ -68,6 +68,14 @@
 // budget, which must warn and never fail the run; and brokenFontCheck's first run must skip each reading's crops while
 // a font is held, quickly.
 //
+// A reading's time limit (HARNESS_READING_LIMIT): limitCheck runs run.mjs four times, side by side, with the limit at
+// 30 s, on copies of the good site whose long_cells page stops answering at the phone viewport, in the checks, the
+// counts, the fonts and the crops (and, in the first, a feature's page as it settles). Each reading must be given up at
+// the limit, keeping what it had done, and the run must end, write provenance.json and say so; the step it was in
+// settles the rest: in the checks, the checks not run `error` rows naming the limit and the counts empty (exit 1); in
+// the counts, the families not yet counted empty counts (exit 1); in the fonts and the crops, what was not taken a
+// fonts and a crop problem, the crop already taken kept (exit 0).
+//
 // Exit 1 on any mismatch, so the job fails before the real run. In GitHub Actions each site's mismatches are also an
 // ::error:: annotation, so the run's annotations say what CI read.
 //
@@ -81,7 +89,7 @@ import { delimiter, dirname, extname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { METRIC_COLUMNS, countKeyOf, keyOf, metricKeyOf, parseCountsCsv, parseCsv, parseMetricsCsv, sanitiseMetricRows, toCountsCsv, toCsv, toMetricsCsv } from "../lib/csv.mjs";
-import { runChecks } from "../lib/engine.mjs";
+import { readingLimit, runChecks } from "../lib/engine.mjs";
 import { chromium } from "@playwright/test";
 import YAML from "yaml";
 import { serve } from "../lib/server.mjs";
@@ -479,6 +487,8 @@ async function unitChecks() {
     [optionLabels("name: 2023"), optionLabels("label: 1.50"), optionLabels("name: a\nname: b")], [["2023"], ["1.50"], ["b"]]);
   eq("crops: HARNESS_CROP_BUDGET sets the run's crop budget only to a finite number of ms in (0, 3600000]", ["Infinity", "1", "0", "abc", undefined, "3600000", "3600001"].map(cropBudget),
     [900000, 1, 900000, 900000, 900000, 3600000, 900000]);
+  eq("a reading's time limit: HARNESS_READING_LIMIT sets it only to a finite number of ms in (0, 2700000]", ["Infinity", "30000", "0", "-5", "abc", undefined, "2700000", "2700001"].map(readingLimit),
+    [360000, 30000, 360000, 360000, 360000, 360000, 2700000, 360000]);
   eq("labels: a page's directives' YAML options, read as YAML",
     [...labelsIn(":::{figure} a.png\n---\nlabel: [a]\n---\n:::\n:::{figure} b.png\n---\nname: >-\n  fig-x\n---\n:::\n:::{figure} c.png\n---\nname:fig\n---\n:::\n")], ["fig-x"]);
   const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
@@ -1081,6 +1091,136 @@ async function fontCheck(goodDir, base) {
 // crops: its fonts held after settling are still loading when each reading's crops begin, so each reading's are skipped,
 // one crop problem each, and the run stays quick.
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
+// run.mjs, as in GitHub Actions, with each reading's time limit at 30 s, on copies of the good site whose long_cells page
+// stops answering at the phone viewport (a loop that never ends), at four steps, run side by side: in the checks (when
+// the overflow check reads the page's scroll width), in the counts (when the third family's measuring evaluation
+// records a surface), in the fonts (when their reading marks the text) and in the crops (at the reading's second shot,
+// when Playwright puts the shot's style in the page); in the checks' run, the feature's page (code_cells) also stops
+// answering once it has loaded. Each run must end well within the job's time and write provenance.json, with the
+// readings given up in reading_limit.at_limit (the step each was in, its context closed) and the "Readings at their
+// time limit" warning; every other reading is as on the good site. Each reading given up keeps what it had done, and
+// its step settles the rest. In the checks: the error-marker and console rows kept, the overflow an `error` row naming
+// the limit, every count empty with the reading's `uncounted` entry (family null), no metrics rows; the feature's
+// `present` an `error` row naming the limit; exit 1. In the counts: every row kept, the families counted before the
+// step kept with their metrics rows, the rest empty counts with an `uncounted` entry each, the fonts not read a
+// `fonts` problem, the crops not taken a crop problem, exit 1. In the fonts: every row and count kept, the metrics rows
+// with no crop, the fonts a `fonts` problem and the crops a crop problem, exit 0. In the crops: likewise, but the fonts
+// read (no `fonts` problem) and the first shot kept, its file named by its rows and in provenance's crops; exit 0.
+const LIMIT_TRAPS = {
+  checks: `<script>/* the self-test's page that stops answering in the checks: its overflow reading, at the phone viewport */
+if (window.innerWidth < 500) Object.defineProperty(document.documentElement, "scrollWidth", { get() { for (;;) {} } });</script>`,
+  counts: `<script>/* the self-test's page that stops answering in the counts: the third family's evaluation that records a surface, at the phone viewport */
+if (window.innerWidth < 500) {
+  const els = []; let rounds = 0, armed = false;
+  els.push = function (...a) { if (!armed) { armed = true; rounds++; setTimeout(() => { armed = false; }, 0); } if (rounds >= 3) for (;;) {} return Array.prototype.push.apply(this, a); };
+  window.__harnessSurfaces = { els, at: new Map() };
+}</script>`,
+  fonts: `<script>/* the self-test's page that stops answering in the fonts: when their reading marks the text, at the phone viewport */
+if (window.innerWidth < 500) { const set = Element.prototype.setAttribute; Element.prototype.setAttribute = function (n, v) { if (n === "data-harness-text") for (;;) {} return set.call(this, n, v); }; }</script>`,
+  crops: `<script>/* the self-test's page that stops answering in the crops: at its second shot (the style Playwright puts in the page for each), at the phone viewport */
+if (window.innerWidth < 500) { let shots = 0; new MutationObserver((ms) => { for (const m of ms) for (const x of m.addedNodes) if (x.nodeName === "STYLE" && x.textContent.includes("data-harness-hide") && ++shots >= 2) for (;;) {} }).observe(document, { childList: true, subtree: true }); }</script>`,
+};
+// the feature's page (header-title, on code_cells at desktop) stops answering once it has loaded, in the checks' run
+const LIMIT_FEATURE_TRAP = `<script>/* the self-test's page that stops answering once loaded: the feature's */
+addEventListener("load", () => setTimeout(() => { for (;;) {} }, 0));</script>`;
+const LIMIT_STEPS = { checks: "checking the overflow", counts: /^counting [a-z0-9-]+$/, fonts: "reading the fonts", crops: "taking the crops" };
+async function limitCheck(goodDir, base) {
+  const work = await mkdtemp(join(tmpdir(), "harness-selftest-limit-"));
+  const problems = [];
+  try {
+    const table = await quietTable(work);
+    const families = YAML.parse(await readFile(table, "utf8")).families.filter((f) => f.selector != null).map((f) => f.id);
+    const started = Date.now();
+    const runs = await Promise.all(Object.entries(LIMIT_TRAPS).map(async ([step, trap]) => {
+      const dir = join(work, `site-${step}`), page = await siteCopy(goodDir, dir, "long_cells");
+      await writeFile(page, (await readFile(page, "utf8")).replace("<head>", `<head>${trap}`));
+      if (step === "checks") {
+        const feature = join(dir, theme.pagePath("code_cells") === "" || theme.pagePath("code_cells").endsWith("/") ? join(theme.pagePath("code_cells"), "index.html") : theme.pagePath("code_cells"));
+        await writeFile(feature, (await readFile(feature, "utf8")).replace("<head>", `<head>${LIMIT_FEATURE_TRAP}`));
+      }
+      const out = join(work, `out-${step}`);
+      const r = await runMjsAsync(["--dir", dir, "--base-path", base, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
+        "--only", "header-title", "--pages", "long_cells", "--quiet", "--out", out], quietEnv({ GITHUB_ACTIONS: "true", HARNESS_READING_LIMIT: "30000" }));
+      return { step, r, out, seconds: Math.round((Date.now() - started) / 1000) };
+    }));
+    const why = "the reading did not finish in 30 s, its time limit (HARNESS_READING_LIMIT)";
+    for (const { step, r, out, seconds } of runs) {
+      const said = (msg) => problems.push(`${step}: ${msg}`);
+      const prov = await provenanceOf(out);
+      const rows = await rowsOf(join(out, "rendered.csv"), parseCsv, problems, `rendered.csv (${step})`) ?? [];
+      const counts = await rowsOf(join(out, "counts.csv"), parseCountsCsv, problems, `counts.csv (${step})`) ?? [];
+      const metrics = await rowsOf(join(out, "metrics.csv"), parseMetricsCsv, problems, `metrics.csv (${step})`) ?? [];
+      const phone = (x) => x.page === "long_cells" && x.viewport === "phone";
+      const at = prov?.reading_limit?.at_limit ?? [];
+      const stepOk = (x) => (typeof LIMIT_STEPS[step] === "string" ? x.step === LIMIT_STEPS[step] : LIMIT_STEPS[step].test(x.step));
+      const n = step === "checks" ? 4 : 2;
+      const got = { exit: r.status, ended: seconds <= 150, provenance: !!prov, seconds: prov?.reading_limit?.seconds, at: at.map((x) => `${x.page} ${x.family} ${x.viewport} ${x.scheme} ${x.family === "page" ? stepOk(x) : x.step} ${x.closed}`).sort(),
+        warning: r.stdout.includes(`::warning title=Readings at their time limit::${n} reading(s) given up at their 30 s time limit`) };
+      const want = { exit: ["checks", "counts"].includes(step) ? 1 : 0, ended: true, provenance: true, seconds: 30, at: [
+        ...(step === "checks" ? ["code_cells header-title desktop dark settling its page true", "code_cells header-title desktop light settling its page true"] : []),
+        "long_cells page phone dark true true", "long_cells page phone light true true"], warning: true };
+      if (JSON.stringify(got) !== JSON.stringify(want)) said(`expected ${JSON.stringify(want)}, got ${JSON.stringify({ ...got, seconds_taken: seconds, steps: at.map((x) => x.step) })}`);
+      const pageRows = rows.filter((x) => x.family === "page"), phoneRows = pageRows.filter(phone);
+      const others = { rows: pageRows.filter((x) => !phone(x)), counts: counts.filter((x) => !phone(x)) };
+      if (others.rows.length !== 12 || others.rows.some((x) => x.result === "error") || others.counts.length !== families.length * 4 || others.counts.some((x) => x.drawn === ""))
+        said(`expected the other readings' rows and counts as on the good site, got ${JSON.stringify({ rows: others.rows.length, errors: others.rows.filter((x) => x.result === "error").map((x) => `${x.viewport} ${x.scheme} ${x.check}`), empty: others.counts.filter((x) => x.drawn === "").length })}`);
+      const phoneCounts = counts.filter(phone), phoneMetrics = metrics.filter(phone);
+      const uncounted = (prov?.drawn?.uncounted ?? []).filter(phone);
+      const faults = (prov?.metrics?.faults ?? []).filter(phone), cropFaults = (prov?.metrics?.crops?.faults ?? []).filter(phone);
+      const fontsFaults = faults.filter((f) => f.kind === "fonts");
+      const fontsWhy = (f) => f.family === null && f.why.startsWith(`${why}, while `) && f.why.endsWith(", so the fonts its text rendered with were not read");
+      const cropWhy = (f, rest) => f.family === null && f.why.startsWith(`${why}, while `) && f.why.endsWith(rest ? ", so the surfaces it had not yet cropped are not" : ", so none of its surfaces is cropped");
+      const rowsSeen = phoneRows.map((x) => `${x.scheme} ${x.check} ${x.result}${x.result === "error" ? `: ${x.detail}` : ""}`).sort();
+      if (step === "checks") {
+        const wantRows = ["light", "dark"].flatMap((s) => [`${s} console pass`, `${s} error-marker pass`, `${s} overflow error: ${why}, while checking the overflow, so this check had not run`]).sort();
+        if (JSON.stringify(rowsSeen) !== JSON.stringify(wantRows)) said(`expected the error-marker and console rows kept and the overflow an error row naming the limit, got ${JSON.stringify(rowsSeen)}`);
+        // the feature, given up as it settled: its one check an error row naming the limit
+        const feature = rows.filter((x) => x.family === "header-title").map((x) => `${x.scheme} ${x.check} ${x.result}: ${x.detail}`).sort();
+        const wantFeature = ["dark", "light"].map((s) => `${s} present error: ${why}, while settling its page, so this check had not run`);
+        if (JSON.stringify(feature) !== JSON.stringify(wantFeature)) said(`expected the feature's present row an error naming the limit, got ${JSON.stringify(feature)}`);
+        if (phoneCounts.length !== families.length * 2 || phoneCounts.some((x) => x.drawn !== "" || x.shown !== "") || phoneMetrics.length || uncounted.length !== 2 || uncounted.some((u) => u.family !== null || !u.why.startsWith(why))
+          || fontsFaults.length || cropFaults.length)
+          said(`expected every count empty, no metrics rows, one uncounted entry a reading and no fonts or crop problem, got ${JSON.stringify({ counts: phoneCounts.length, taken: phoneCounts.filter((x) => x.drawn !== "").length, metrics: phoneMetrics.length, uncounted, fonts: fontsFaults.length, crops: cropFaults.length })}`);
+        continue;
+      }
+      if (phoneRows.length !== 6 || phoneRows.some((x) => x.result === "error")) said(`expected every check row kept, got ${JSON.stringify(rowsSeen)}`);
+      // in the crops, the first shot kept (its file named by its rows), and a second that timed out may be a problem of
+      // its own; before them, no crop
+      const limitFaults = cropFaults.filter((f) => f.why.startsWith(why)), shotFaults = cropFaults.filter((f) => !f.why.startsWith(why));
+      const kept = ["light", "dark"].map((sc) => new Set(phoneMetrics.filter((x) => x.scheme === sc && x.crop).map((x) => x.crop)).size);
+      if ((step === "crops" ? kept.some((k) => k !== 1) || shotFaults.some((f) => !/the shot failed/.test(f.why)) : kept.some((k) => k !== 0) || shotFaults.length)
+        || limitFaults.length !== 2 || limitFaults.some((f) => !cropWhy(f, step === "crops")) || !r.stdout.includes("::warning title=Crop problems::"))
+        said(`expected ${step === "crops" ? "the first shot of each phone reading kept" : "no crop for the phone readings"} and one crop problem each naming the limit, got ${JSON.stringify({ kept, faults: cropFaults.map((f) => f.why) })}`);
+      // provenance's crops are the files the rows name, the kept ones included
+      const named = [...new Set(metrics.filter((x) => x.crop).map((x) => `${x.crop} ${x.sha256}`))].sort();
+      if (prov?.metrics?.crops?.files !== named.length || prov?.metrics?.crops?.digest !== createHash("sha256").update(named.join("\n"), "utf8").digest("hex"))
+        said(`expected provenance's crops to be the ${named.length} files the rows name, got ${prov?.metrics?.crops?.files}`);
+      if (step === "crops" ? fontsFaults.length : fontsFaults.length !== 2 || fontsFaults.some((f) => !fontsWhy(f)))
+        said(`expected ${step === "crops" ? "no fonts problem (the fonts were read)" : "one fonts problem a reading naming the limit"}, got ${JSON.stringify(fontsFaults.map((f) => f.why))}`);
+      if (step === "counts") {
+        // the families counted before the step, kept with their rows; the rest empty, each with its uncounted entry
+        for (const scheme of ["light", "dark"]) {
+          const mine = phoneCounts.filter((x) => x.scheme === scheme), taken = mine.filter((x) => x.drawn !== ""), empty = mine.filter((x) => x.drawn === "");
+          const hung = at.find((x) => x.scheme === scheme)?.step?.replace(/^counting /, "");
+          const before = families.slice(0, families.indexOf(hung));
+          const theirs = uncounted.filter((u) => u.scheme === scheme);
+          if (mine.length !== families.length || !before.length || JSON.stringify(taken.map((x) => x.family)) !== JSON.stringify(before) || JSON.stringify(empty.map((x) => x.family)) !== JSON.stringify(families.slice(before.length))
+            || JSON.stringify(theirs.map((u) => u.family)) !== JSON.stringify(families.slice(before.length)) || theirs.some((u) => !u.why.startsWith(why))
+            || phoneMetrics.filter((x) => x.scheme === scheme).some((x) => !before.includes(x.family)) || !phoneMetrics.some((x) => x.scheme === scheme))
+            said(`${scheme}: expected the families before ${hung} counted and measured, the rest empty with an uncounted entry each, got ${JSON.stringify({ taken: taken.map((x) => x.family), empty: empty.map((x) => x.family), uncounted: theirs.map((u) => u.family), measured: [...new Set(phoneMetrics.filter((x) => x.scheme === scheme).map((x) => x.family))] })}`);
+        }
+      } else if (phoneCounts.length !== families.length * 2 || phoneCounts.some((x) => x.drawn === "") || uncounted.length || !phoneMetrics.length)
+        said(`expected every count and metrics row kept, got ${JSON.stringify({ counts: phoneCounts.length, empty: phoneCounts.filter((x) => x.drawn === "").length, uncounted, metrics: phoneMetrics.length })}`);
+      problems.push(...(await cropProblems(metrics, join(out, "crops"), shownOf(prov))).map((p) => `${step}: ${p}`));
+    }
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's readings past their time limit on the good site built for ${base}: a page that stops answering in the checks or the counts (exit 1), the fonts or the crops (exit 0) is given up at 30 s, keeps what it had done, and the run ends${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  for (const p of problems) console.log(`       ${p}`);
+  return problems;
+}
+
 function serveBreaking(dir, base, refused) {
   let firstHeld = 0;
   const server = createServer(async (req, res) => {
@@ -1289,7 +1429,7 @@ try {
       if (warned.length) annotate("error", [`self-test: run.mjs's warning for a problem with the metrics, on the good site built for ${base}`, ...warned]);
       // the source labels and the fingerprint read no base: once is enough
       if (base === BASES[0]) {
-        for (const [what, c] of [["run.mjs's crops", cropCheck], ["run.mjs where what the metrics read beside the pages fails", envCheck], ["run.mjs without --labels", lecturesCheck], ["run.mjs's fingerprint", fontCheck], ["run.mjs's fonts whose bytes cannot be read", brokenFontCheck]]) {
+        for (const [what, c] of [["run.mjs's crops", cropCheck], ["run.mjs where what the metrics read beside the pages fails", envCheck], ["run.mjs without --labels", lecturesCheck], ["run.mjs's fingerprint", fontCheck], ["run.mjs's fonts whose bytes cannot be read", brokenFontCheck], ["run.mjs's readings past their time limit", limitCheck]]) {
           const found = await c(join(into, "good"), base);
           bad += found.length;
           if (found.length) annotate("error", [`self-test: ${what}, on the good site built for ${base}`, ...found]);

@@ -614,11 +614,14 @@ const size = (r) => `${Math.round(r.width * 100) / 100}x${Math.round(r.height * 
  * that times out (the reading's crops stop there), and a reading or a run past its budget (`deadline`, the run's) are
  * one crop problem for the reading's surfaces not cropped (family null). Never a throw. `shotTimeout` is each shot's
  * limit (the self-test shortens it). Resolves to { files: [{ path, sha256, bytes, family, page, viewport, scheme, box?,
- * shown? }], excluded: [{ page, viewport, scheme, family, n, why }], faults, ms }.
+ * shown? }], excluded: [{ page, viewport, scheme, family, n, why }], faults, ms }. `signal` is the reading's: `out`, set
+ * here, is what the step has done so far; once `aborted` (the reading given up at its time limit, which keeps `out` as
+ * it then stands), the step takes no further shot, and a file it wrote meanwhile is removed, as no row will name it.
  */
-export async function cropReading(page, { plan, where, content, dir, buildInfo = false, deadline = Infinity, shotTimeout = SHOT_TIMEOUT }) {
+export async function cropReading(page, { plan, where, content, dir, buildInfo = false, deadline = Infinity, shotTimeout = SHOT_TIMEOUT, signal = {} }) {
   const started = Date.now();
   const out = { files: [], excluded: [], faults: [], ms: 0 };
+  signal.out = out;
   const fault = (family, n, why) => out.faults.push({ ...where, kind: "crop", family, n, why: String(why).replace(/\s+/g, " ").trim().slice(0, 300) });
   const exclude = (row, why) => out.excluded.push({ ...where, family: row.family, n: row.n, why });
   const done = () => { out.ms = Date.now() - started; return out; };
@@ -658,6 +661,7 @@ export async function cropReading(page, { plan, where, content, dir, buildInfo =
       const rows = byEl.get(el), owner = rows[0];
       if (volatile[i]) { for (const r of rows) exclude(r, `volatile: ${volatile[i]}`); continue; }
       if (volatile[i] === null) { fault(owner.family, owner.n, "the surface's element has left the page, so it is not cropped"); continue; }
+      if (signal.aborted) break;
       stop ??= Date.now() > deadline ? "the run's crop budget is spent" : Date.now() - started > READING_BUDGET ? `the reading's ${READING_BUDGET / 1000} s for its crops are spent` : null;
       if (stop) { left++; continue; }
       let buf, handle = null, clip = null, lifted = 0;
@@ -691,6 +695,7 @@ export async function cropReading(page, { plan, where, content, dir, buildInfo =
       catch (e) { fault(owner.family, owner.n, `the crop could not be hashed: ${e.message}`); continue; }
       try { await mkdir(join(dir, owner.family), { recursive: true }); await writeFile(join(dir, path), buf); }
       catch (e) { fault(owner.family, owner.n, `crops/${path} could not be written: ${e.message}`); continue; }
+      if (signal.aborted) { await rm(join(dir, path), { force: true }).catch(() => {}); break; }
       for (const r of rows) Object.assign(r, { crop: path, sha256: sha });
       out.files.push({ path, sha256: sha, bytes: buf.length, family: owner.family, page: where.page, viewport: where.viewport, scheme: where.scheme, ...(clip ?? {}) });
     }
