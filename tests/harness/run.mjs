@@ -348,7 +348,8 @@ async function main() {
     page_viewports: PAGE_VIEWPORTS,
     schemes: theme.schemeHow,
     playwright,
-    browser: `chromium ${browserVersion}`,
+    // null where the deadline had passed before the browser's launch
+    browser: browserVersion ? `chromium ${browserVersion}` : null,
     node: process.version,
     started: started.toISOString().replace(/\.\d+Z$/, "Z"),
     finished: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
@@ -608,7 +609,7 @@ function metricsSummary(metrics, tie, faults, provenance, drawn) {
     `Keys: ${kinds.join(", ")}; none, so paired by n: ${e.key}.`,
     `Empty values: text ${e.text} (no visible text), overflow ${e.overflow} (an inline box), body text ${e.body_text}${noBody.length ? ` (${noBody.slice(0, 6).join("; ")}${noBody.length > 6 ? "; …" : ""})` : ""}, every measure ${e.measures}.`,
     faults.length ? `Metrics problems: ${faults.length} (${Object.entries(faultCounts(faults)).filter(([k, n]) => n || ["measures", "key", "body text"].includes(k)).map(([k, n]) => `${k} ${n}`).join(", ")}): ${faults.slice(0, 6).map(faultWords).join("; ")}${faults.length > 6 ? "; …" : ""}` : "Metrics problems: none (every surface measured and keyed, every body text read).",
-    `Environment: ${env.runner.image_os ?? "no runner image"} ${env.runner.image_version ?? ""}`.trimEnd() + `${env.os_release ? `, ${env.os_release}` : ""}, chromium ${env.browser.build}${env.maths.mathjax.length ? `, MathJax ${env.maths.mathjax.join(", ")}` : ""}${env.maths.katex.length ? `, KaTeX ${env.maths.katex.join(", ")}` : ""}; fonts ${String(f.fingerprint ?? "").slice(0, 12) || "unread"} (${f.rendered.length} rendered, ${f.files.length} font files in the main frames${f.frame_files.length ? `, ${f.frame_files.length} in frames, not fingerprinted` : ""}${f.unread ? `, ${f.unread} reading(s) unread` : ""}${f.installed ? `; installed ${f.installed.count} in ${f.installed.files} files, hashed in ${f.installed.seconds} s, ${f.installed.sha256.slice(0, 12)}` : "; no installed fonts listed"}).`,
+    `Environment: ${env.runner.image_os ?? "no runner image"} ${env.runner.image_version ?? ""}`.trimEnd() + `${env.os_release ? `, ${env.os_release}` : ""}, chromium ${env.browser.build ?? "not launched"}${env.maths.mathjax.length ? `, MathJax ${env.maths.mathjax.join(", ")}` : ""}${env.maths.katex.length ? `, KaTeX ${env.maths.katex.join(", ")}` : ""}; fonts ${String(f.fingerprint ?? "").slice(0, 12) || "unread"} (${f.rendered.length} rendered, ${f.files.length} font files in the main frames${f.frame_files.length ? `, ${f.frame_files.length} in frames, not fingerprinted` : ""}${f.unread ? `, ${f.unread} reading(s) unread` : ""}${f.installed ? `; installed ${f.installed.count} in ${f.installed.files} files, hashed in ${f.installed.seconds} s, ${f.installed.sha256.slice(0, 12)}` : "; no installed fonts listed"}).`,
     `Web fonts rendered: ${[...new Set(f.rendered.filter((x) => x.endsWith(", web")).map((x) => x.replace(/ \(.*$/, "")))].join(", ") || "none"}.`,
   ];
 }

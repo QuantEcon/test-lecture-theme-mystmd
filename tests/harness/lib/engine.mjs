@@ -626,8 +626,9 @@ async function pool(tasks, jobs) {
  * replaced neither relaunches nor counts towards two in a row. The readings already on the old browser go on there,
  * each to its own limit, and the old browser is closed (CLOSE_LIMIT ms at most) once the last of them ends. A reading
  * about to start waits for a relaunch under way. No relaunch starts past `deadline` (the run's), and a relaunch waits
- * for its browser no longer than the time left to it, as no reading starts after it. A browser that cannot be
- * (re)launched starts no further reading (`broken`).
+ * for its browser no longer than the time left to it, as no reading starts after it; nor is the first browser launched
+ * once the deadline has passed (every reading is then not started). A browser that cannot be (re)launched starts no
+ * further reading (`broken`).
  */
 export function browsers(launch, { deadline = Infinity } = {}) {
   const all = [], relaunches = [], users = new Map(), retired = new Set(), closing = [];
@@ -655,7 +656,7 @@ export function browsers(launch, { deadline = Infinity } = {}) {
   const release = (x) => { users.set(x, Math.max(0, (users.get(x) ?? 0) - 1)); retire(x); };
   return {
     all, relaunches,
-    first: () => start(null),
+    first: () => (deadline - Date.now() > 0 ? start(null) : Promise.resolve()),
     /**
      * The browser for a reading about to start, counted as in use until `after` or `release`; or null (`broken` says
      * why, or none, past the deadline). A relaunch under way is waited for, and a browser found disconnected is
@@ -718,7 +719,8 @@ export function readings({ b, deadline = Infinity, words = RUN_WORDS, readingLim
     }
     const { result, givenUp: g } = await limited(Math.min(readingLimit, left), left < readingLimit, (state) => body(browser, state), settle, { browser, words });
     if (g) givenUp.push({ ...who, cause: g.cause, step: g.step, why: g.why, closed: g.closed, at: new Date().toISOString() });
-    if (breaker && g?.cause === "reading limit" && who.family === "page" && metricsStep(g.step)) {
+    // the readings that open it: one given up after it opened is in givenUp, and opens nothing
+    if (breaker && !breaker.opened && g?.cause === "reading limit" && who.family === "page" && metricsStep(g.step)) {
       breaker.trippedBy.push({ page: who.page, viewport: who.viewport, scheme: who.scheme, step: g.step });
       if (breaker.trippedBy.length >= breaker.threshold) breaker.opened ??= new Date().toISOString().replace(/\.\d+Z$/, "Z");
     }
@@ -787,7 +789,8 @@ export async function runChecks({ theme, table, drawn = null, site, order, pages
       fonts: run.metrics ? done.map((r) => r.fonts).filter(Boolean) : null,
       crops: run.crops ? done.map((r) => r.crops).filter(Boolean) : null,
       givenUp, notStarted, relaunches: b.relaunches, breaker: run.breaker, limits: LIMITS,
-      browserVersion: b.all[0].version(),
+      // none where the deadline had passed before the first launch
+      browserVersion: b.all[0]?.version() ?? null,
     };
   } finally {
     await b.close();

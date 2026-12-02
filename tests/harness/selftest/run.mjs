@@ -820,14 +820,18 @@ async function limitUnits(eq) {
     await pause(150);
     L.made[0].kill();
     const got = await b.get();
+    // and no first browser once the deadline has passed
+    const L0 = standInLaunch([0]), b0 = browsers(L0.launch, { deadline: Date.now() - 1 });
+    await b0.first();
+    const none = { got: await b0.get(), launches: L0.timeouts.length, broken: b0.broken };
     const L2 = standInLaunch([0, 5000]), b2 = browsers(L2.launch, { deadline: Date.now() + 300 });
     await b2.first();
     L2.made[0].kill();
     const t = Date.now();
     const got2 = await b2.get();
-    eq("limits: no relaunch past the deadline, and a relaunch waits no longer than the time left to it",
-      { got, launches: L.timeouts.length, got2, bounded: L2.timeouts[1] > 0 && L2.timeouts[1] <= 300, quick: Date.now() - t < 1500, broken: /^the browser could not be relaunched: Timeout/.test(b2.broken ?? "") },
-      { got: null, launches: 1, got2: null, bounded: true, quick: true, broken: true });
+    eq("limits: no relaunch past the deadline, no first launch either, and a relaunch waits no longer than the time left to it",
+      { none, got, launches: L.timeouts.length, got2, bounded: L2.timeouts[1] > 0 && L2.timeouts[1] <= 300, quick: Date.now() - t < 1500, broken: /^the browser could not be relaunched: Timeout/.test(b2.broken ?? "") },
+      { none: { got: null, launches: 0, broken: null }, got: null, launches: 1, got2: null, bounded: true, quick: true, broken: true });
     await b.close();
     await b2.close();
   }
@@ -857,9 +861,11 @@ async function limitUnits(eq) {
     await R.reading(page("tablet"), "p2", hold("reading the fonts"), settle, () => []);
     const one = breaker.opened;
     await R.reading(page("phone"), "p3", hold("taking the crops"), settle, () => []);
-    eq("limits: the metrics breaker opens on the second page reading given up at its limit in a step only the metrics need, and not on a feature's or a count's",
-      { one, opened: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(breaker.opened ?? ""), tripped: breaker.trippedBy.map((x) => `${x.viewport} ${x.step}`), givenUp: R.givenUp.length },
-      { one: null, opened: true, tripped: ["tablet reading the fonts", "phone taking the crops"], givenUp: 4 });
+    const opened = breaker.opened;
+    await R.reading({ ...page("phone"), scheme: "dark" }, "p4", hold("reading the body text"), settle, () => []);
+    eq("limits: the metrics breaker opens on the second page reading given up at its limit in a step only the metrics need, not on a feature's or a count's, and records only the readings that opened it",
+      { one, opened: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(breaker.opened ?? ""), same: breaker.opened === opened, tripped: breaker.trippedBy.map((x) => `${x.viewport} ${x.step}`), givenUp: R.givenUp.length },
+      { one: null, opened: true, same: true, tripped: ["tablet reading the fonts", "phone taking the crops"], givenUp: 5 });
     await b.close();
   }
 }
@@ -1466,7 +1472,8 @@ const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".
 // counts alone, quickly; one metrics problem and one crop problem for the run say so; every check ran and every count
 // was taken, so exit 0 (before the breaker, the run's limit came with readings not started: exit 1).
 //   J, the job's deadline (HARNESS_JOB_START, from harness.yml, and HARNESS_JOB_LIMIT) already passed as the run starts:
-// no reading starts, each naming the job's limit; provenance records the job's start and the deadline it set; exit 1.
+// no browser is launched and no reading starts, each naming the job's limit; provenance records the job's start and
+// the deadline it set; exit 1.
 const LIMIT_HOLD = (base, hook = "poll") => `(() => { const x = new XMLHttpRequest(); x.open("GET", ${JSON.stringify(base)} + ${JSON.stringify(hook === "poll" ? "poll" : `__selftest/${hook}`)}, false); try { x.send(); } catch {} })()`;
 const LIMIT_AT = { phone: "innerWidth < 500", tablet: "innerWidth >= 500 && innerWidth < 1000", desktop: "innerWidth >= 1000", dark: '(localStorage.getItem("setContrast") === "1" || matchMedia("(prefers-color-scheme: dark)").matches)' };
 const firstCount = (when, hold) => `{ const cv = Element.prototype.checkVisibility; Element.prototype.checkVisibility = function (o) { if (${when}) ${hold}; return cv.call(this, o); }; }`;
@@ -1688,8 +1695,9 @@ async function limitCheck(goodDir, base) {
         const words = "not run: the run had reached the job's 10 s limit from its start (HARNESS_JOB_LIMIT) before this reading began";
         const rl = prov?.run_limit;
         if (notStarted.length !== 8 || notStarted.some((x) => x.why !== words) || rows.some((x) => x.result !== "error" || x.detail !== words) || given.length
-          || rl?.deadline_by !== "job" || !rl?.job?.start || rl?.job?.seconds !== 10 || Date.parse(rl.deadline) !== Date.parse(rl.job.start) + 10_000 || seconds > 60)
-          said(`expected no reading started, each naming the job's limit, and provenance to record the job's start and its deadline, got ${JSON.stringify({ notStarted: notStarted.length, why: notStarted[0]?.why, given: given.length, runLimit: rl && { by: rl.deadline_by, job: rl.job, deadline: rl.deadline }, seconds })}`);
+          || rl?.deadline_by !== "job" || !rl?.job?.start || rl?.job?.seconds !== 10 || Date.parse(rl.deadline) !== Date.parse(rl.job.start) + 10_000 || seconds > 60
+          || prov?.environment?.browser?.build !== null)
+          said(`expected no reading started, each naming the job's limit, no browser launched, and provenance to record the job's start and its deadline, got ${JSON.stringify({ notStarted: notStarted.length, why: notStarted[0]?.why, given: given.length, browser: prov?.environment?.browser?.build, runLimit: rl && { by: rl.deadline_by, job: rl.job, deadline: rl.deadline }, seconds })}`);
       }
     }
   } finally {
