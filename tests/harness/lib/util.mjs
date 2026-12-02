@@ -65,11 +65,29 @@ export async function stableDom(page, { timeout = 10_000 } = {}) {
   }, undefined, { timeout, polling: 250 }).catch(() => {});
 }
 
-/** Network idle (bounded), web fonts, then a stable document. */
-export async function settleBase(page) {
-  await page.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
-  await page.evaluate(() => document.fonts.ready.then(() => true)).catch(() => {});
-  await stableDom(page);
+/**
+ * Wait in the page for `ready()` (a function the page runs, returning a promise, such as `() => document.fonts.ready`)
+ * to settle, `ms` at most: true when it settled, false when it did not in time (or the evaluation failed). The bound
+ * runs in the page, so a promise that never settles (a web font whose bytes never come keeps `document.fonts.ready`
+ * pending) never holds the reading; a page whose main thread has stopped answers nothing, and the reading's own time
+ * limit (engine.mjs) gives it up in the step it is in.
+ */
+export async function readyWithin(page, ready, ms) {
+  const wait = inPage((ms) => Promise.race([
+    Promise.resolve().then(harnessReady).then(() => true, () => true),
+    new Promise((r) => setTimeout(() => r(false), ms)),
+  ]), `function harnessReady() { return (${String(ready)})(); }`);
+  return page.evaluate(wait, ms).catch(() => false);
+}
+
+/**
+ * Network idle (bounded, `idle` ms), the page's web fonts (`document.fonts.ready`, `fonts` ms at most), then a stable
+ * document (`stable` ms at most). Each wait ends at its bound, and settling goes on.
+ */
+export async function settleBase(page, { idle = 20_000, fonts = 15_000, stable = 10_000 } = {}) {
+  await page.waitForLoadState("networkidle", { timeout: idle }).catch(() => {});
+  await readyWithin(page, () => document.fonts.ready, fonts);
+  await stableDom(page, { timeout: stable });
 }
 
 // The in-page helpers below run in the browser. Each is written once and declared inside every evaluation that needs

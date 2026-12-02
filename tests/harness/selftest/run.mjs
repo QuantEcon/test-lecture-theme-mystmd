@@ -69,13 +69,25 @@
 // budget, which must warn and never fail the run; and brokenFontCheck's first run must skip each reading's crops while
 // a font is held, quickly.
 //
-// The time limits (HARNESS_READING_LIMIT, HARNESS_RUN_LIMIT): limitCheck runs run.mjs six times, side by side, on
-// copies of the good site whose long_cells page stops answering (it asks the self-test's server for a page that never
-// comes) at a chosen reading and step, or crashes or stops the browser: in the checks, in the counts, in each step only
-// the metrics need, a crash (the browser killed, a page's renderer killed), a browser that stops answering, and the
-// run's own limit. Each reading given up must keep what it had done, the step it was in settling the rest (exit 1 for
-// a check or a count not taken, 0 else); the browser must be relaunched after a crash or a context that does not close;
-// readings not started by the run's limit must say so; and every run must end and write provenance.json.
+// The time limits (HARNESS_READING_LIMIT, HARNESS_RUN_LIMIT, HARNESS_JOB_LIMIT from HARNESS_JOB_START): the unit cases
+// pin their readings, the run's deadline, and their own rules with stand-in browsers (limitUnits: a reading given up,
+// a browser that disconnects, a relaunch waited for, the readings that count towards one, a replaced browser closed, no
+// relaunch past the deadline, the time left counted after a relaunch, the metrics breaker); and limitCheck runs run.mjs
+// nine times, side by side, on copies of the good site whose long_cells page stops answering (it asks the self-test's
+// server for a page that never comes) at a chosen reading and step, or crashes or stops the browser: in the checks, in
+// the counts, in each step only the metrics need, a crash (the browser killed, a page's renderer killed, in the counts
+// and in the crops; one reading at a time and two), a browser that stops answering, the run's own limit, a stall in a
+// step only the metrics need on every page (the metrics breaker), and the job's deadline. Each reading given up must
+// keep what it had done, the step it was in settling the rest (exit 1 for a check or a count not taken, 0 else); the
+// browser must be relaunched after a crash or a context that does not close; readings not started by the deadline
+// must say so; and every run must end and write provenance.json.
+//
+// The counts not taken (provenance's drawn.uncounted) are compared too, with those the expected counts imply: a page
+// reading with none taken one entry, family null, naming its error rows' why; the selector that throws one a reading.
+// That selector is the family expected-good-counts.csv leaves empty at every reading, whatever its text.
+//
+// The self-test's temporary directories (tempDir) are removed as each case ends, and as the self-test exits, however
+// it exits; those of a self-test killed outright, by the next.
 //
 // Exit 1 on any mismatch, so the job fails before the real run. In GitHub Actions each site's mismatches are also an
 // ::error:: annotation, so the run's annotations say what CI read.
@@ -84,17 +96,18 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
+import { rmSync } from "node:fs";
 import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import { delimiter, dirname, extname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
 import { METRIC_COLUMNS, countKeyOf, keyOf, metricKeyOf, parseCountsCsv, parseCsv, parseMetricsCsv, sanitiseMetricRows, toCountsCsv, toCsv, toMetricsCsv } from "../lib/csv.mjs";
-import { readingLimit, runChecks, runLimit, timeLimits } from "../lib/engine.mjs";
+import { Unanswered, browsers, limited, readingLimit, readings, runChecks, runDeadline, runLimit, stepper, timeLimits } from "../lib/engine.mjs";
 import { chromium } from "@playwright/test";
 import YAML from "yaml";
 import { serve } from "../lib/server.mjs";
-import { loadTimeout, oneLine } from "../lib/util.mjs";
+import { countDrawn, loadTimeout, oneLine, readyWithin, settleBase } from "../lib/util.mjs";
 import { readDrawn, readTable } from "../lib/table.mjs";
 import { fontWait, settleGrowing } from "../lib/engine.mjs";
 import { docutilsId, mystIdentifier } from "../lib/labels.mjs";
@@ -106,6 +119,40 @@ const PAGES = ["intro", "typography", "code_cells", "long_cells", "math", "build
 const BASES = [theme.basePath, "/"];
 const write = process.argv.includes("--print"); // print each site's rows as CSV, to write a new expected file by hand
 const CI = process.env.GITHUB_ACTIONS === "true";
+
+// The self-test's temporary directories (its sites, their copies and run.mjs's outputs), in the system's temp directory,
+// each named harness-selftest-<this process's id>-<what>-…: every case removes its own when it ends, however it ends;
+// whatever is left when the self-test exits (an error, Ctrl-C, SIGTERM or SIGHUP) is removed then; and one left by a
+// self-test killed outright (SIGKILL, which nothing can catch) is removed by the next self-test, once its process has
+// gone. So none piles up.
+const temps = new Set();
+const TEMP = /^harness-selftest-(\d+)-/;
+async function tempDir(what) {
+  const dir = await mkdtemp(join(tmpdir(), `harness-selftest-${process.pid}-${what}-`));
+  temps.add(dir);
+  return dir;
+}
+async function removeTemp(dir) {
+  temps.delete(dir);
+  await rm(dir, { recursive: true, force: true });
+}
+function removeTemps() {
+  for (const dir of temps) { try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+  temps.clear();
+}
+process.on("exit", removeTemps);
+// the run.mjs runs the self-test starts in the background, stopped with it (Playwright closes each one's browser)
+const children = new Set();
+const inBackground = (p) => { children.add(p); p.on("close", () => children.delete(p)); return p; };
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => { for (const p of children) p.kill("SIGTERM"); removeTemps(); process.exit(128 + osConstants.signals[sig]); });
+/** The directories a self-test killed outright left: those of a process that is no longer running. */
+async function sweepTemps() {
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+  for (const name of await readdir(tmpdir()).catch(() => [])) {
+    const pid = Number(TEMP.exec(name)?.[1]);
+    if (pid && pid !== process.pid && !alive(pid)) await rm(join(tmpdir(), name), { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 /** A workflow command's message: GitHub reads `%`, CR and LF escaped. */
 const escape = (s) => String(s).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
@@ -144,6 +191,27 @@ function compareCounts(want, counts) {
   return problems;
 }
 
+/**
+ * The counts not taken (provenance's drawn.uncounted, which stage 3 reads for its uncounted readings) against those
+ * the expected counts imply, in order: a reading with no count taken (the page did not load, or its scheme did not
+ * take effect) is one entry for the page, family null, whose why is that reading's error rows' detail; a family whose
+ * count alone is empty (its selector threw) is one entry of its own, whose why says so.
+ */
+function compareUncounted(want, uncounted, rows) {
+  const problems = [];
+  const reading = (x) => `${x.page}|${x.viewport}|${x.scheme}`;
+  const empty = new Map(), families = new Set(want.map((w) => w.family));
+  for (const w of want) if (w.drawn === "") (empty.get(reading(w)) ?? empty.set(reading(w), []).get(reading(w))).push(w.family);
+  const expected = [...empty].flatMap(([k, fs]) => (fs.length === families.size ? [`${k}|page`] : fs.map((f) => `${k}|${f}`)));
+  const got = uncounted.map((u) => `${reading(u)}|${u.family ?? "page"}`);
+  if (got.join("\n") !== expected.join("\n")) problems.push(`uncounted: expected ${expected.length} entries (${expected.filter((x) => x.endsWith("|page")).length} for a whole page reading), got ${got.length} (${got.filter((x) => x.endsWith("|page")).length}): first difference at ${expected.find((x, i) => got[i] !== x) ?? got[expected.length]}`);
+  for (const u of uncounted) {
+    const errors = rows.filter((r) => r.family === "page" && reading(r) === reading(u) && r.result === "error");
+    if (u.family === null ? !errors.length || errors.some((r) => r.detail !== u.why) : !/^the selector threw: /.test(u.why)) problems.push(`uncounted: ${reading(u)} ${u.family ?? "(the page)"}: why "${oneLine(u.why, 120)}" is not ${u.family === null ? "its error rows' detail" : "the selector that threw"}`);
+  }
+  return problems;
+}
+
 /** The metrics against the expected ones: every row there, in the same place, with every value the same. */
 function compareMetrics(want, metrics) {
   const problems = [];
@@ -166,10 +234,11 @@ function compareMetrics(want, metrics) {
 
 async function check(name, dir, base, table) {
   const server = await serve(dir, base);
-  const cropDir = await mkdtemp(join(tmpdir(), "harness-selftest-crops-"));
+  let cropDir = null;
   try {
+    cropDir = await tempDir("crops");
     const site = { mode: "dir", base: server.base, url: server.url, origin: new URL(server.url).origin, publishedBase: new URL(server.base, theme.publishedBase).href };
-    const { rows, counts, metrics, faults, crops } = await runChecks({ theme, table, drawn, site, order: PAGES, jobs: 4, labels, crops: { dir: cropDir } });
+    const { rows, counts, uncounted, metrics, faults, crops } = await runChecks({ theme, table, drawn, site, order: PAGES, jobs: 4, labels, crops: { dir: cropDir } });
     // the expected files hold no SHA-256: --print writes the column empty
     if (write) { process.stdout.write(`--- ${name} at ${base}\n${toCsv(rows)}--- ${name} at ${base}, counts\n${toCountsCsv(counts)}--- ${name} at ${base}, metrics\n${toMetricsCsv(metrics).replace(/,[0-9a-f]{64}$/gm, ",")}`); return []; }
     const want = parseCsv(await readFile(join(HERE, `expected-${name}.csv`), "utf8"));
@@ -185,6 +254,7 @@ async function check(name, dir, base, table) {
     for (const k of got.keys()) problems.push(`unexpected row: ${k} ${got.get(k).result} (${got.get(k).detail})`);
     const wantCounts = parseCountsCsv(await readFile(join(HERE, `expected-${name}-counts.csv`), "utf8"));
     problems.push(...compareCounts(wantCounts, counts));
+    problems.push(...compareUncounted(wantCounts, uncounted, rows));
     const wantMetrics = parseMetricsCsv(await readFile(join(HERE, `expected-${name}-metrics.csv`), "utf8"));
     problems.push(...compareMetrics(wantMetrics, metrics));
     for (const f of faults) problems.push(`metrics: ${f.page} ${f.family} ${f.viewport} ${f.scheme} ${f.n}: ${f.why}`);
@@ -204,7 +274,7 @@ async function check(name, dir, base, table) {
     return problems;
   } finally {
     await server.close();
-    await rm(cropDir, { recursive: true, force: true });
+    if (cropDir) await removeTemp(cropDir);
   }
 }
 
@@ -286,10 +356,8 @@ async function cropProblems(metrics, dir, shown = new Map()) {
 // when run.mjs derives the page's address from the base it serves the site at; served at the other, its build-base
 // check must stop it with exit 2.
 async function baseCheck(dir, built) {
-  const out = await mkdtemp(join(tmpdir(), "harness-selftest-out-"));
-  const env = { ...process.env };
-  delete env.GITHUB_STEP_SUMMARY; // this run's summary is not the job's
-  delete env.GITHUB_ACTIONS; // nor are its annotations
+  const out = await tempDir("out");
+  const env = quietEnv(); // this run's summary is not the job's, nor are its annotations
   const run = (base) => spawnSync(process.execPath, [join(HERE, "..", "run.mjs"), "--dir", dir, "--base-path", base,
     "--table", join(HERE, "locators.yml"), "--only", "page-meta", "--no-pages", "--quiet", "--out", out], { encoding: "utf8", env });
   const other = BASES.find((b) => b !== built);
@@ -309,7 +377,7 @@ async function baseCheck(dir, built) {
     const wrong = run(other);
     if (wrong.status !== 2 || !/was not built for the base/.test(wrong.stderr)) problems.push(`built for ${built}, at ${other}: expected exit 2 from the build-base check, got ${wrong.status} (${wrong.stderr.trim().split("\n").pop()})`);
   } finally {
-    await rm(out, { recursive: true, force: true });
+    await removeTemp(out);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${built}: page-meta passes at ${built}, and the build-base check stops it at ${other}${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -323,15 +391,13 @@ async function baseCheck(dir, built) {
 // --no-metrics, it must write the same counts and no metrics.csv, and say so in provenance.json.
 const DRAWN_PAGE = "typography";
 async function drawnCheck(dir, base) {
-  const env = { ...process.env };
-  delete env.GITHUB_STEP_SUMMARY;
-  delete env.GITHUB_ACTIONS;
+  const env = quietEnv();
   const problems = [];
   const wantCounts = parseCountsCsv(await readFile(join(HERE, "expected-good-counts.csv"), "utf8")).filter((x) => x.page === DRAWN_PAGE);
   const wantMetrics = parseMetricsCsv(await readFile(join(HERE, "expected-good-metrics.csv"), "utf8")).filter((x) => x.page === DRAWN_PAGE);
-  const thrower = drawn.counted.find((f) => typeof f.selector === "string" && f.selector.endsWith(":captioned"))?.id;
+  const thrower = await throwerOf();
   for (const metrics of [true, false]) {
-    const out = await mkdtemp(join(tmpdir(), "harness-selftest-out-"));
+    const out = await tempDir("out");
     const say = (p) => problems.push(`${metrics ? "" : "--no-metrics: "}${p}`);
     try {
       const r = spawnSync(process.execPath, [join(HERE, "..", "run.mjs"), "--dir", dir, "--base-path", base, "--table", join(HERE, "locators.yml"),
@@ -364,7 +430,7 @@ async function drawnCheck(dir, base) {
       } else if (await access(join(out, "crops")).then(() => true, () => false)) say("expected no crops/ without metrics, and found one");
       else if (prov.metrics !== null || prov.environment?.fonts !== null) say(`expected provenance metrics and environment.fonts null, got ${JSON.stringify(prov.metrics)?.slice(0, 120)}, ${JSON.stringify(prov.environment?.fonts)?.slice(0, 80)}`);
     } finally {
-      await rm(out, { recursive: true, force: true });
+      await removeTemp(out);
     }
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's counts and metrics on the good site built for ${base}, at ${DRAWN_PAGE}: both written, the selector that threw recorded, exit 1; with --no-metrics the counts alone${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
@@ -488,11 +554,27 @@ async function unitChecks() {
     [optionLabels("name: 2023"), optionLabels("label: 1.50"), optionLabels("name: a\nname: b")], [["2023"], ["1.50"], ["b"]]);
   eq("crops: HARNESS_CROP_BUDGET sets the run's crop budget only to a finite number of ms in (0, 3600000]", ["Infinity", "1", "0", "abc", undefined, "3600000", "3600001"].map(cropBudget),
     [900000, 1, 900000, 900000, 900000, 3600000, 900000]);
-  eq("the time limits: HARNESS_READING_LIMIT and HARNESS_RUN_LIMIT take a whole number of ms from 10000 to 2700000, and record a value refused",
-    { reading: ["Infinity", "30000", "9999", "10000", "30000.5", "-5", "abc", undefined, "2700000", "2700001"].map(readingLimit), run: ["1500000", "9999", "abc", undefined, "2700000", "2700001"].map(runLimit),
-      limits: timeLimits({ HARNESS_READING_LIMIT: "5000", HARNESS_RUN_LIMIT: "600000" }) },
-    { reading: [360000, 30000, 360000, 10000, 360000, 360000, 360000, 360000, 2700000, 360000], run: [1500000, 1500000, 1500000, 1500000, 2700000, 1500000],
-      limits: { reading: { name: "HARNESS_READING_LIMIT", ms: 360000, refused: "5000" }, run: { name: "HARNESS_RUN_LIMIT", ms: 600000, refused: null } } });
+  eq("the time limits: HARNESS_READING_LIMIT, HARNESS_RUN_LIMIT and HARNESS_JOB_LIMIT take a whole number of ms from 10000 to 2700000 in decimal digits alone (no hexadecimal, exponent, sign, space or point), and record a value refused",
+    { reading: ["Infinity", "30000", "9999", "10000", "30000.5", "-5", "abc", undefined, "2700000", "2700001", "0x2710", "1e4", " 20000 ", "+20000", "20000.0", "020000"].map(readingLimit),
+      run: ["1500000", "9999", "abc", undefined, "2700000", "2700001", "0x2710", "1e4"].map(runLimit),
+      limits: timeLimits({ HARNESS_READING_LIMIT: "5000", HARNESS_RUN_LIMIT: "600000", HARNESS_JOB_LIMIT: " 60000" }) },
+    { reading: [360000, 30000, 360000, 10000, 360000, 360000, 360000, 360000, 2700000, 360000, 360000, 360000, 360000, 360000, 360000, 20000],
+      run: [1500000, 1500000, 1500000, 1500000, 2700000, 1500000, 1500000, 1500000],
+      limits: { reading: { name: "HARNESS_READING_LIMIT", ms: 360000, refused: "5000" }, run: { name: "HARNESS_RUN_LIMIT", ms: 600000, refused: null }, job: { name: "HARNESS_JOB_LIMIT", ms: 2400000, refused: " 60000" } } });
+  // the run's deadline: its own limit from its start, or the job's from the job's start (HARNESS_JOB_START), the nearer;
+  // a job start that is not digits alone, or lies more than a minute ahead or 45 minutes back, refused
+  {
+    const t0 = 1_800_000_000_000;
+    const d = (env) => { const x = runDeadline(t0, env, t0); return [x.at - t0, x.by, x.job.start === null ? null : x.job.start - t0, x.job.refused, x.words]; };
+    eq("the run's deadline: the run's limit, or the job's from its start where that comes first, and a job start refused",
+      [d({}), d({ HARNESS_JOB_START: String(t0 - 1_200_000) }), d({ HARNESS_JOB_START: String(t0 - 60_000) }), d({ HARNESS_JOB_START: String(t0 + 120_000) }),
+        d({ HARNESS_JOB_START: String(t0 - 2_800_000) }), d({ HARNESS_JOB_START: "1.8e12" }), d({ HARNESS_JOB_START: String(t0), HARNESS_JOB_LIMIT: "10000", HARNESS_RUN_LIMIT: "20000" })],
+      [[1500000, "run", null, null, "its 1500 s time limit (HARNESS_RUN_LIMIT)"], [1200000, "job", -1200000, null, "the job's 2400 s limit from its start (HARNESS_JOB_LIMIT)"],
+        [1500000, "run", -60000, null, "its 1500 s time limit (HARNESS_RUN_LIMIT)"], [1500000, "run", null, String(t0 + 120_000), "its 1500 s time limit (HARNESS_RUN_LIMIT)"],
+        [1500000, "run", null, String(t0 - 2_800_000), "its 1500 s time limit (HARNESS_RUN_LIMIT)"], [1500000, "run", null, "1.8e12", "its 1500 s time limit (HARNESS_RUN_LIMIT)"],
+        [10000, "job", 0, null, "the job's 10 s limit from its start (HARNESS_JOB_LIMIT)"]]);
+  }
+  await limitUnits(eq);
   eq("labels: a page's directives' YAML options, read as YAML",
     [...labelsIn(":::{figure} a.png\n---\nlabel: [a]\n---\n:::\n:::{figure} b.png\n---\nname: >-\n  fig-x\n---\n:::\n:::{figure} c.png\n---\nname:fig\n---\n:::\n")], ["fig-x"]);
   const W = labelSites([...labelsIn(":::{figure} a.png\n---\nname: fig#1\n---\n:::\n(fig-1)=\n## Head\n")], theme.labelIds);
@@ -504,7 +586,7 @@ async function unitChecks() {
       + ":::{figure} c.png\r\n---\r\nname: fig-c  # a comment\r\n---\r\n:::\r\n")].sort(),
     ["Sec_One", "Short_Path_Ex1", "a:y0", "eq:cagan_demand", "fig-b", "fig-c", "fig-random-walk", "flow_fig", "footnote-1"]);
   // a page's source: missing, or there and unreadable
-  const src = await mkdtemp(join(tmpdir(), "harness-selftest-src-"));
+  const src = await tempDir("src");
   try {
     await writeFile(join(src, "a.md"), "(top)=\n# A\n");
     await mkdir(join(src, "b.md"));
@@ -512,7 +594,7 @@ async function unitChecks() {
     eq("labels: a source that is missing, and one that is there and cannot be read", { labels: got.labels, missing: got.missing, unreadable: got.unreadable.map((u) => [u.page, /EISDIR|directory/i.test(u.why)]) },
       { labels: { a: ["top"], b: [], c: [] }, missing: ["c"], unreadable: [["b", true]] });
   } finally {
-    await rm(src, { recursive: true, force: true });
+    await removeTemp(src);
   }
   // the tie check, holding and failing
   const c = (family, shown) => ({ page: "p", family, viewport: "desktop", scheme: "light", drawn: shown, shown });
@@ -598,6 +680,26 @@ async function unitChecks() {
     await plain.close();
     const thrown = await one("#tie", THROWING_THEME);
     eq("measure: a source that throws keeps the measures, and says so", { keyFault: /deliberately/.test(thrown?.keyFault ?? ""), text: thrown?.text }, { keyFault: true, text: "span" });
+    // a drawn selector's {in}: the text tested is that of the element's first `in` descendant (none: not counted), not
+    // its own; without `in`, its own (mystmd's exercise and proof families count by their header)
+    const within = await browser.newPage();
+    await within.setContent(`<div class="x"><b class="h">Solution 1</b> its text</div><div class="x">Solution text <b class="h">Exercise 2</b></div><div class="x">Solution, and no header</div><div class="x"><i>first</i> <b class="h">Solution 3</b></div><div class="x" style="display:none"><b class="h">Solution 4</b></div>`);
+    eq("drawn: {select, in, text} tests the first `in` descendant's text, and {select, text} the element's own", [await countDrawn(within, { select: ".x", in: ".h", text: "^Solution\\b" }), await countDrawn(within, { select: ".x", text: "^Solution\\b" })],
+      [{ drawn: 3, shown: 2 }, { drawn: 4, shown: 3 }]);
+    await within.close();
+    // settling's waits end at their bounds: a page whose web font never comes keeps document.fonts.ready pending, and
+    // settling goes on without it (the mystmd_native stall of 2026-11-29 may have been such a wait)
+    const held = await browser.newPage();
+    await held.route("**/u-settle.woff2", () => {});
+    await held.setContent(`<style>@font-face{font-family:USettle;src:url(https://u.invalid/u-settle.woff2)}</style><p style="font-family:USettle">a font whose bytes never come</p>`, { waitUntil: "domcontentloaded" });
+    const settleStart = Date.now();
+    // each wait raced against a timer of the self-test's own, so a wait with no bound fails here rather than hangs
+    const atMost = (p, ms, what) => Promise.race([p, new Promise((r) => setTimeout(() => r(what), ms))]);
+    const settled = await atMost(settleBase(held, { idle: 300, fonts: 500, stable: 2000 }).then(() => "settled"), 8000, "still settling after 8 s");
+    const ready = await atMost(readyWithin(held, () => document.fonts.ready, 300), 3000, "still waiting after 3 s");
+    eq("settling: document.fonts.ready waited for its bound at most, and settling goes on", { settled, ready, quick: Date.now() - settleStart < 6000 },
+      { settled: "settled", ready: false, quick: true });
+    await held.close();
     await cropUnits(browser, eq);
   } finally {
     await browser.close();
@@ -605,6 +707,167 @@ async function unitChecks() {
   console.log(`${problems.length ? "FAIL" : "ok  "} the unit cases: the key's rules, the source labels, the tie check, the fingerprint and the measures${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
+}
+
+// The time limits' own rules, with stand-in browsers (a launch that takes as long as it is told, a browser that
+// disconnects when told), so each holds exactly and at once: a reading given up (limited) keeps its step and no
+// context, and its body stops at its next step; a reading whose browser disconnects stops then, not at its limit; a
+// reading about to start waits for a relaunch under way, and a browser found disconnected is relaunched first; only
+// readings on the current browser count towards two in a row, and a replaced browser is closed once its last reading
+// ends; no relaunch starts past the deadline, and one waits no longer than the time left; a reading that waited for a
+// relaunch starts only with time left after it; and the metrics breaker opens on its second page reading given up in
+// a step only the metrics need, and on nothing else.
+function standIn(name) {
+  const once = new Map();
+  return {
+    name, connected: true, closed: false, listeners: () => once.size,
+    isConnected() { return this.connected; },
+    once(event, f) { if (event === "disconnected") once.set(f, true); },
+    off(event, f) { once.delete(f); },
+    kill() { this.connected = false; for (const f of [...once.keys()]) { once.delete(f); f(); } },
+    async close() { this.closed = true; if (this.connected) this.kill(); },
+    version() { return "0.0.0"; },
+  };
+}
+/** A stand-in launch: the nth browser comes after delays[n] ms, or the launch fails at its timeout where that is sooner. */
+function standInLaunch(delays = []) {
+  const made = [], timeouts = [];
+  const launch = (timeout) => {
+    const x = standIn(`b${timeouts.length + 1}`), delay = delays[timeouts.length] ?? 0;
+    timeouts.push(timeout);
+    return new Promise((ok, fail) => (delay > timeout ? setTimeout(() => fail(new Error(`Timeout ${timeout}ms exceeded`)), timeout) : setTimeout(() => { made.push(x); ok(x); }, delay)));
+  };
+  return { launch, made, timeouts };
+}
+async function limitUnits(eq) {
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  const never = () => new Promise(() => {});
+  {
+    let aborted = null, after = null;
+    const r = await limited(300, false, async (state) => { const at = stepper(state); await pause(600); aborted = state.signal.aborted; try { at("next"); after = "went on"; } catch (e) { after = e.message; } },
+      (state, why) => ({ step: state.step, why }));
+    await pause(500);
+    eq("limits: a reading past its limit before its context opened is given up in its step, with no context (closed null), and its body, told it was given up, stops at its next step",
+      { cause: r.givenUp?.cause, step: r.givenUp?.step, closed: r.givenUp?.closed, settled: r.result?.step, why: r.givenUp?.why, aborted, after },
+      { cause: "reading limit", step: "opening its browser context", closed: null, settled: "opening its browser context", why: "the reading did not finish in 0.3 s, its time limit (HARNESS_READING_LIMIT), while opening its browser context", aborted: true, after: "the reading was given up" });
+  }
+  {
+    const x = standIn("x"), t = Date.now();
+    setTimeout(() => x.kill(), 100);
+    const r = await limited(5000, false, never, (state, why) => why, { browser: x });
+    const y = standIn("y"), t2 = Date.now();
+    y.kill();
+    const r2 = await limited(5000, false, never, (state, why) => why, { browser: y });
+    const z = standIn("z");
+    await limited(5000, false, async () => "done", () => null, { browser: z });
+    eq("limits: a reading whose browser disconnects, or had disconnected, stops then, not at its limit, and a reading that ends leaves no listener on its browser",
+      { cause: r.givenUp?.cause, why: r.givenUp?.why, quick: Date.now() - t < 2000, cause2: r2.givenUp?.cause, quick2: Date.now() - t2 < 1000, listeners: z.listeners() },
+      { cause: "error", why: "the reading stopped (the browser disconnected) while opening its browser context", quick: true, cause2: "error", quick2: true, listeners: 0 });
+  }
+  {
+    const L = standInLaunch([0, 200]), b = browsers(L.launch);
+    await b.first();
+    const b1 = await b.get();
+    b1.kill();
+    const relaunch = b.after(b1, { cause: "error" });
+    const next = await b.get();
+    await relaunch;
+    eq("limits: a reading about to start waits for a relaunch under way, and gets its browser", { next: next?.name, relaunches: b.relaunches.map((x) => x.why), closed: b1.closed },
+      { next: "b2", relaunches: ["the browser disconnected (it crashed or was closed)"], closed: true });
+    await b.close();
+  }
+  {
+    const L = standInLaunch([0, 50]), b = browsers(L.launch);
+    await b.first();
+    L.made[0].kill();
+    const got = await b.get();
+    eq("limits: a browser found disconnected as a reading is about to start is relaunched first", { got: got?.name, relaunches: b.relaunches.length, closed: L.made[0].closed }, { got: "b2", relaunches: 1, closed: true });
+    await b.close();
+  }
+  {
+    const L = standInLaunch([0, 0, 0]), b = browsers(L.launch);
+    await b.first();
+    const r1 = await b.get(), r2 = await b.get();
+    await b.after(r1, { cause: "reading limit", closed: false });
+    const openWhileUsed = !r1.closed;
+    await b.after(r2, { cause: "reading limit", closed: true });
+    const closedAfter = r1.closed;
+    const r3 = await b.get();
+    await b.after(r3, { cause: "reading limit", closed: true });
+    const r4 = await b.get();
+    await b.after(r4, { cause: "reading limit", closed: true });
+    eq("limits: a reading on a browser already replaced neither relaunches nor counts towards two in a row, and the replaced browser is closed once its last reading ends",
+      { relaunches: b.relaunches.map((x) => x.why), openWhileUsed, closedAfter, r3: r3.name, r4: r4.name },
+      { relaunches: ["a reading's browser context did not close in 10 s (the browser stopped answering)", "two readings in a row were given up at their time limit"], openWhileUsed: true, closedAfter: true, r3: "b2", r4: "b2" });
+    await b.close();
+  }
+  {
+    // a browser that does not open a reading's context or page in 30 s has stopped answering: the reading stops on it,
+    // and the browser is relaunched
+    const r = await limited(5000, false, async () => { throw new Unanswered("page"); }, (state, why) => why);
+    const L = standInLaunch([0, 0]), b = browsers(L.launch);
+    await b.first();
+    const x = await b.get();
+    await b.after(x, r.givenUp);
+    eq("limits: a browser that did not open a reading's page in 30 s: the reading stops on it, and the browser is relaunched",
+      { cause: r.givenUp?.cause, unanswered: r.givenUp?.unanswered, why: r.givenUp?.why, relaunches: b.relaunches.map((y) => y.why), closed: x.closed },
+      { cause: "error", unanswered: "page", why: "the reading stopped (the browser did not open the reading's page in 30 s) while opening its browser context", relaunches: ["the browser did not open a reading's page in 30 s (it stopped answering)"], closed: true });
+    await b.close();
+  }
+  {
+    const L = standInLaunch([0]), b = browsers(L.launch, { deadline: Date.now() + 100 });
+    await b.first();
+    await pause(150);
+    L.made[0].kill();
+    const got = await b.get();
+    // and no first browser once the deadline has passed
+    const L0 = standInLaunch([0]), b0 = browsers(L0.launch, { deadline: Date.now() - 1 });
+    await b0.first();
+    const none = { got: await b0.get(), launches: L0.timeouts.length, broken: b0.broken };
+    const L2 = standInLaunch([0, 5000]), b2 = browsers(L2.launch, { deadline: Date.now() + 300 });
+    await b2.first();
+    L2.made[0].kill();
+    const t = Date.now();
+    const got2 = await b2.get();
+    eq("limits: no relaunch past the deadline, no first launch either, and a relaunch waits no longer than the time left to it",
+      { none, got, launches: L.timeouts.length, got2, bounded: L2.timeouts[1] > 0 && L2.timeouts[1] <= 300, quick: Date.now() - t < 1500, broken: /^the browser could not be relaunched: Timeout/.test(b2.broken ?? "") },
+      { none: { got: null, launches: 0, broken: null }, got: null, launches: 1, got2: null, bounded: true, quick: true, broken: true });
+    await b.close();
+    await b2.close();
+  }
+  {
+    const L = standInLaunch([0, 5000]), deadline = Date.now() + 300, b = browsers(L.launch, { deadline });
+    await b.first();
+    const R = readings({ b, deadline, words: "its test deadline" });
+    L.made[0].kill();
+    let ran = false;
+    const t = Date.now();
+    const rows = await R.reading({ page: "p", family: "page", viewport: "desktop", scheme: "light" }, "p", async () => { ran = true; return []; }, () => [], (why) => [why]);
+    eq("limits: a reading that waited for a relaunch takes the time left after the wait, and with none left is not started, naming the deadline",
+      { ran, rows, notStarted: R.notStarted.map((x) => x.why), quick: Date.now() - t < 1500 },
+      { ran: false, rows: ["not run: the run had reached its test deadline before this reading began"], notStarted: ["not run: the run had reached its test deadline before this reading began"], quick: true });
+    await b.close();
+  }
+  {
+    const L = standInLaunch([0, 0, 0, 0]), b = browsers(L.launch);
+    await b.first();
+    const breaker = { threshold: 2, trippedBy: [], opened: null, skipped: [] };
+    const R = readings({ b, readingLimit: 150, breaker });
+    const hold = (step) => async (browser, state) => { state.step = step; await never(); };
+    const page = (v) => ({ page: "p", family: "page", viewport: v, scheme: "light" });
+    const settle = () => ({ rows: [] });
+    await R.reading({ page: "p", family: "f", viewport: "desktop", scheme: "light" }, "f", hold("reading the fonts"), settle, () => []);
+    await R.reading(page("desktop"), "p1", hold("counting code-cell"), settle, () => []);
+    await R.reading(page("tablet"), "p2", hold("reading the fonts"), settle, () => []);
+    const one = breaker.opened;
+    await R.reading(page("phone"), "p3", hold("taking the crops"), settle, () => []);
+    const opened = breaker.opened;
+    await R.reading({ ...page("phone"), scheme: "dark" }, "p4", hold("reading the body text"), settle, () => []);
+    eq("limits: the metrics breaker opens on the second page reading given up at its limit in a step only the metrics need, not on a feature's or a count's, and records only the readings that opened it",
+      { one, opened: /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(breaker.opened ?? ""), same: breaker.opened === opened, tripped: breaker.trippedBy.map((x) => `${x.viewport} ${x.step}`), givenUp: R.givenUp.length },
+      { one: null, opened: true, same: true, tripped: ["tablet reading the fonts", "phone taking the crops"], givenUp: 5 });
+    await b.close();
+  }
 }
 
 // The crops' own rules, on a page of their own: a fixed header outside the content, with a child that sets its own
@@ -637,7 +900,7 @@ async function cropUnits(browser, eq) {
   eq("crops: a PNG's size from its header, and none for what is not a PNG", [pngSize(Buffer.from("89504e470d0a1a0a0000000d49484452000003200000004b0806000000", "hex")), pngSize(Buffer.from("not a png at all, not at all"))], [{ width: 800, height: 75 }, null]);
   const pair = [{ path: "b/p-desktop-light-1.png", sha256: "1".repeat(64) }, { path: "a/p-desktop-dark-2.png", sha256: "2".repeat(64) }];
   eq("crops: the digest, in any order", [cropDigest(pair), cropDigest([...pair].reverse())], Array(2).fill("49981ec311849f3e78b9b7b0d7a5eeba322b94eed35b10b2c8a338bf7cc2b702"));
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-cropunit-"));
+  const work = await tempDir("cropunit");
   // the plan of a page's surfaces: each family's selector's rows, with their elements
   const planOf = async (page, families) => {
     const plan = [];
@@ -727,8 +990,35 @@ async function cropUnits(browser, eq) {
     const mv = await cropReading(moving, { plan: await planOf(moving, [["move", ".u-move"], ["after", ".u-after"]]), where, content: "#u-mv", dir: join(work, "moving"), shotTimeout: 1000 });
     eq("crops: a shot that times out stops the reading's crops, the rest one problem", { files: mv.files.length, faults: mv.faults.map((f) => `${f.family} ${f.family ? /the shot failed/.test(f.why) : /a shot timed out, so 1 more/.test(f.why)}`) }, { files: 0, faults: ["move true", "null true"] });
     await moving.close();
+    // a reading given up while its crops are taken (its signal aborted): no shot after it, and a crop written as it came
+    // removed, as no row will name it; the page counts the shots (each puts the crop style in the page)
+    const shots = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await shots.setContent(`<!doctype html><html><head><style>body{margin:0} .c{display:block;width:300px;height:40px;background:#eeeeee}</style><script>window.__shots = 0; new MutationObserver((ms) => { for (const m of ms) for (const x of m.addedNodes) if (x.nodeName === "STYLE" && x.textContent.includes("data-harness-hide")) window.__shots++; }).observe(document, { childList: true, subtree: true });</script></head><body><main id="u-sig"><div class="c u-s1">one</div><div class="c u-s2">two</div></main><div style="display:none">${"<i></i>".repeat(3000)}</div></body></html>`);
+    // `aborted` read false the first `n` times, then true: the step reads it before each shot and after each crop is written
+    const abortsAfter = (n) => { let reads = 0; return { get aborted() { return ++reads > n; } }; };
+    const sigRun = async (name, extra) => {
+      await shots.evaluate(() => { window.__shots = 0; });
+      const r = await cropReading(shots, { plan: await planOf(shots, [["one", ".u-s1"], ["two", ".u-s2"]]), where, content: "#u-sig", dir: join(work, name), ...extra });
+      const left = (await readdir(join(work, name), { recursive: true }).catch(() => [])).filter((f) => f.endsWith(".png"));
+      return { files: r.files.map((f) => f.path), left: left.length, shots: await shots.evaluate(() => window.__shots), faults: r.faults.map((f) => f.why) };
+    };
+    eq("crops: a reading given up as its first crop is written: that crop removed, and no further shot", await sigRun("sig-written", { signal: abortsAfter(1) }), { files: [], left: 0, shots: 1, faults: [] });
+    eq("crops: a reading given up after its first crop: the crop kept, and no further shot", await sigRun("sig-next", { signal: abortsAfter(2) }), { files: [crop("one")], left: 1, shots: 1, faults: [] });
+    // the reading's own budget for its crops (300 s; shortened here to 1 ms, which marking the chrome of the page's 3,000
+    // more elements outlasts): spent, no further shot, one problem
+    const spentReading = await sigRun("budget", { budget: 1 });
+    eq("crops: a reading whose own budget for its crops is spent takes no further shot, one problem", { files: spentReading.files.length, shots: spentReading.shots, faults: spentReading.faults.map((w) => /^the reading's 0\.001 s for its crops are spent, so 2 more of the reading's surface\(s\) are not cropped$/.test(w)) },
+      { files: 0, shots: 0, faults: [true] });
+    await shots.close();
+    // a surface an ancestor clips, below the window: the page is scrolled to it before its shot, as an element shot is
+    const below = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    await below.setContent(`<!doctype html><html><head><style>body{margin:0} .c{display:block;width:300px;height:200px;background:#eeeeee}</style></head><body><main id="u-below"><div style="height:2000px"></div><div style="max-height:50px;overflow:hidden"><div class="c u-low">capped, below the window</div></div><div style="height:2000px"></div></main></body></html>`);
+    const low = await cropReading(below, { plan: await planOf(below, [["low", ".u-low"]]), where, content: "#u-below", dir: join(work, "below") });
+    eq("crops: a clipped surface below the window is shot with the page scrolled to it", { files: low.files.map((f) => `${f.path} ${f.shown}`), scrolled: await below.evaluate(() => window.scrollY) >= 1900 },
+      { files: [`${crop("low")} 300x50`], scrolled: true });
+    await below.close();
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
 }
 
@@ -739,10 +1029,28 @@ async function rowsOf(file, parse, problems, what) {
   try { return parse(text); } catch (e) { problems.push(`${what} does not parse: ${e.message}`); return null; }
 }
 
+/**
+ * The self-test drawn table's family whose selector throws: the one family expected-good-counts.csv leaves empty at
+ * every reading of the good site, where every page loads, so the lookup is the expected counts', whatever the
+ * selector's text; and good's own run (check) shows that each of its empty counts is a selector that threw. Exactly
+ * one, or the self-test stops here.
+ */
+let thrower = null;
+async function throwerOf() {
+  thrower ??= (async () => {
+    const want = parseCountsCsv(await readFile(join(HERE, "expected-good-counts.csv"), "utf8"));
+    const ids = [...new Set(want.map((w) => w.family))].filter((f) => want.every((w) => w.family !== f || w.drawn === ""));
+    if (ids.length !== 1 || !drawn.counted.some((f) => f.id === ids[0])) throw new Error(`selftest/drawn.yml needs exactly one family whose selector throws (empty at every reading of expected-good-counts.csv), found ${JSON.stringify(ids)}`);
+    return ids[0];
+  })();
+  return thrower;
+}
+
 /** The self-test's drawn table less the selector that throws, written into `dir`: a run.mjs run that no count fails. */
 async function quietTable(dir) {
   const t = YAML.parse(await readFile(join(HERE, "drawn.yml"), "utf8"));
-  t.families = t.families.filter((f) => !(typeof f.selector === "string" && f.selector.endsWith(":captioned")));
+  const id = await throwerOf();
+  t.families = t.families.filter((f) => f.id !== id);
   const file = join(dir, "drawn.yml");
   await writeFile(file, YAML.stringify(t));
   return file;
@@ -758,7 +1066,17 @@ async function siteCopy(goodDir, dir, stem) {
 /** The shown size of each clipped crop provenance.json lists: path to "WxH". */
 const shownOf = (prov) => new Map((prov?.metrics?.crops?.clipped ?? []).map((x) => [x.path, x.shown]));
 const runMjs = (args, env) => spawnSync(process.execPath, [join(HERE, "..", "run.mjs"), ...args], { encoding: "utf8", env });
-const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; delete env.GITHUB_STEP_SUMMARY; if (!extra.GITHUB_ACTIONS) delete env.GITHUB_ACTIONS; return env; };
+// the self-test's runs of run.mjs: not the job's summary, nor (unless asked) its annotations, and never the job's own
+// deadline or limits, which only the rendered checks take
+const RUN_ENV = ["HARNESS_JOB_START", "HARNESS_JOB_LIMIT", "HARNESS_RUN_LIMIT", "HARNESS_READING_LIMIT"];
+const quietEnv = (extra = {}) => {
+  const env = { ...process.env };
+  for (const k of RUN_ENV) delete env[k];
+  Object.assign(env, extra);
+  delete env.GITHUB_STEP_SUMMARY;
+  if (!extra.GITHUB_ACTIONS) delete env.GITHUB_ACTIONS;
+  return env;
+};
 
 // run.mjs, as in GitHub Actions, on the good site's long_cells and build_info, for the crops' own record. First: crops/
 // written, every crop metrics.csv names there by structure, one file for the element two families select and one each
@@ -776,7 +1094,7 @@ const quietEnv = (extra = {}) => { const env = { ...process.env, ...extra }; del
 const CROP_PAGES = "long_cells,build_info";
 const REMOVED_CELL = theme.side === "sphinx" ? "div.cell.tag_remove-input" : "#selftest-cell-out";
 async function cropCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-crops-"));
+  const work = await tempDir("crops");
   const problems = [];
   try {
     const table = await quietTable(work);
@@ -851,7 +1169,7 @@ new MutationObserver(() => { if (document.querySelector("[data-harness-hide]")) 
     if (r5.status !== 0 || c5?.files !== 0 || f5.length !== 6 || f5.some((f) => f.family !== null || !/budget is spent/.test(f.why)) || !r5.stdout.includes("crop: long_cells (the reading) desktop light: the run's crop budget is spent"))
       problems.push(`expected a spent crop budget to take no crop, with one problem a reading, worded for the reading, and exit 0, got ${JSON.stringify({ exit: r5.status, files: c5?.files, faults: f5.map((f) => f.why).slice(0, 2), count: f5.length })}`);
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's crops on the good site built for ${base}, at ${CROP_PAGES}: written, named and left out as provenance.json says, its digest recomputed; --no-crops clears them; a crop that cannot be written, a shot that fails, a refused family id, a crops/ that cannot be read and a spent budget are warnings, exit 0; the clipped crops listed${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -896,7 +1214,7 @@ for (const e of document.querySelectorAll(${JSON.stringify(TITLE_BOX)})) {
 const lastLine = (r) => (r.stderr || r.stdout || "").trim().split("\n").pop();
 const provenanceOf = async (out) => JSON.parse(await readFile(join(out, "provenance.json"), "utf8").catch(() => "null"));
 async function faultCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-fault-"));
+  const work = await tempDir("fault");
   const problems = [];
   try {
     const dir = join(work, "site");
@@ -937,7 +1255,7 @@ async function faultCheck(goodDir, base) {
         problems.push(`expected the bordered table's six rows with an overflow of 0, the text in ${ODD_TAG} and no line height, got ${JSON.stringify(odd[0] ?? null).slice(0, 200)}`);
     }
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, a problem of each kind forced in a page reading, with a bordered table, an odd tag and a value the writer's rules refuse: warnings, recorded in provenance, every row written, exit 0${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -949,7 +1267,7 @@ async function faultCheck(goodDir, base) {
 // print the warning, record a labels, a fonts and a writer problem, name the labels file it tried, fingerprint without
 // the installed fonts, and write provenance.json with no rows written and no metrics.csv among its outputs.
 async function envCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-env-"));
+  const work = await tempDir("env");
   const problems = [];
   try {
     const labelsFile = join(work, "bad-labels.yml"), bin = join(work, "bin"), out = join(work, "out");
@@ -971,7 +1289,7 @@ async function envCheck(goodDir, base) {
     if (m?.rows !== 0 || m?.written !== false || prov?.outputs?.includes("metrics.csv")) problems.push(`expected no rows written and no metrics.csv in the outputs, got ${JSON.stringify({ rows: m?.rows, written: m?.written, outputs: prov?.outputs })}`);
     if (f?.installed !== null || !/^[0-9a-f]{64}$/.test(f?.fingerprint ?? "")) problems.push(`expected a fingerprint without the installed fonts, got ${JSON.stringify({ installed: f?.installed, fingerprint: f?.fingerprint })}`);
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, a labels file that does not parse, no fc-list and a metrics.csv that cannot be written: warnings, recorded in provenance, exit 0${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -984,7 +1302,7 @@ async function envCheck(goodDir, base) {
 // typography page's surfaces as the expected metrics do, and record two labels problems: intro's source unreadable,
 // and the pages with no source.
 async function lecturesCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-lectures-"));
+  const work = await tempDir("lectures");
   const problems = [];
   try {
     const root = join(work, "repo"), harness = join(root, "tests", "harness");
@@ -1017,7 +1335,7 @@ async function lecturesCheck(goodDir, base) {
     if (rows && JSON.stringify(rows.map((x) => `${metricKeyOf(x)} ${x.key}`)) !== JSON.stringify(want.map((x) => `${metricKeyOf(x)} ${x.key}`)))
       problems.push(`expected the keys of expected-good-metrics.csv's ${DRAWN_PAGE} rows, got ${rows.filter((x, i) => x.key !== want[i]?.key).slice(0, 2).map((x) => `${metricKeyOf(x)} ${x.key}`).join("; ") || "other rows"}`);
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base} without --labels: the labels read from lectures/${DRAWN_PAGE}.md, a source that cannot be read and the pages with none recorded${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -1032,7 +1350,7 @@ async function lecturesCheck(goodDir, base) {
 // the fifth the installed font file's bytes under the same name and version, and the fingerprint must move for each.
 // The main frame's font file is listed by its path under the base with a hash of its bytes, and the frame's apart.
 async function fontCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-fonts-"));
+  const work = await tempDir("fonts");
   const problems = [];
   try {
     const bin = join(work, "bin"), installedFile = join(work, "selftest-sans.ttf");
@@ -1092,7 +1410,7 @@ async function fontCheck(goodDir, base) {
       if (!one.frame_files.some((f) => f.includes("frame-a.woff2")) || !framed.frame_files.some((f) => f.includes("frame-b.woff2"))) problems.push(`fonts: expected the frame's font files listed apart, got ${JSON.stringify(one.frame_files)} and ${JSON.stringify(framed.frame_files)}`);
     }
   } finally {
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's fingerprint on the good site built for ${base}: it moves with an installed font's version or bytes and a site font's bytes, not with a frame's font or the port${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -1117,7 +1435,7 @@ async function fontCheck(goodDir, base) {
 const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png", ".woff2": "font/woff2" };
 // run.mjs, as in GitHub Actions, on copies of the good site served by the self-test (serveBreaking), whose long_cells
 // page stops answering at a chosen reading and step: it asks the server for a page that never comes (a synchronous
-// request, so the page answers nothing and spends nothing), or for a hook that crashes or stops the browser. Six runs,
+// request, so the page answers nothing and spends nothing), or for a hook that crashes or stops the browser. Nine runs,
 // side by side, each reading's time limit at 30 s unless said. Each must end well within the job's time and write
 // provenance.json, its summary and the "Readings given up" warning; every reading not named is as on the good site.
 //   A, the checks: at phone, the overflow reading; and the feature's page (code_cells) once loaded. The error-marker
@@ -1133,8 +1451,10 @@ const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".
 // in the first, without body columns in the second); each step not taken a problem (measures, body text, fonts, a crop
 // problem), the first shot's crop kept and named; exit 0.
 //   D, a crash, one reading at a time: at tablet, the browser killed when the first family is counted; at phone, the
-// page's renderer killed there. Each such reading stopped by its error, keeping its check rows, its counts not taken;
-// the browser relaunched after each kill, so the readings after it run (they reach their trap); exit 1.
+// page's renderer killed there; at desktop in dark, the page's renderer killed at the second shot of its crops. Each
+// such reading stopped by its error, keeping its check rows, its counts not taken; the one stopped in its crops keeps
+// its counts, metrics and first crop, its failed shots a crop problem each and nothing more; the browser relaunched
+// after each kill of the browser (not after a renderer's), so the readings after it run (they reach their trap); exit 1.
 //   E, a browser that stops answering, one reading at a time, the limit 15 s: at phone in light, every process of the
 // browser stopped (SIGSTOP) when the first family is counted. The reading given up at its limit, its context not
 // closed; the browser relaunched, so phone in dark runs as on the good site; exit 1.
@@ -1142,11 +1462,24 @@ const SITE_TYPES = { ".html": "text/html; charset=utf-8", ".css": "text/css", ".
 // held once loaded. The first is given up at the run's limit, which comes before its own (its limit cut to what is
 // left of the run's), at the deadline; the rest are not started, their checks `error` rows naming the run's limit and
 // their counts not taken; the features run; exit 1, within the run's limit and the closes after it.
+//   G, a crash with two readings at a time: at tablet in light, the browser killed when the first family is counted.
+// The readings on it stopped by the crash (that one and the one beside it); the browser relaunched once, and the
+// readings that start while it relaunches wait for it, so the phone readings run as on the good site; none is not
+// started; exit 1.
+//   H, a stall in a step only the metrics need on every page reading, one reading at a time, the readings' limit 10 s
+// and the run's 45 s: every long_cells reading held in its fonts step. The first two given up there at their limit,
+// keeping their checks, counts and metrics rows; the metrics breaker opens, so the four after take their checks and
+// counts alone, quickly; one metrics problem and one crop problem for the run say so; every check ran and every count
+// was taken, so exit 0 (before the breaker, the run's limit came with readings not started: exit 1).
+//   J, the job's deadline (HARNESS_JOB_START, from harness.yml, and HARNESS_JOB_LIMIT) already passed as the run starts:
+// no browser is launched and no reading starts, each naming the job's limit; provenance records the job's start and
+// the deadline it set; exit 1.
 const LIMIT_HOLD = (base, hook = "poll") => `(() => { const x = new XMLHttpRequest(); x.open("GET", ${JSON.stringify(base)} + ${JSON.stringify(hook === "poll" ? "poll" : `__selftest/${hook}`)}, false); try { x.send(); } catch {} })()`;
-const LIMIT_AT = { phone: "innerWidth < 500", tablet: "innerWidth >= 500 && innerWidth < 1000", dark: '(localStorage.getItem("setContrast") === "1" || matchMedia("(prefers-color-scheme: dark)").matches)' };
+const LIMIT_AT = { phone: "innerWidth < 500", tablet: "innerWidth >= 500 && innerWidth < 1000", desktop: "innerWidth >= 1000", dark: '(localStorage.getItem("setContrast") === "1" || matchMedia("(prefers-color-scheme: dark)").matches)' };
 const firstCount = (when, hold) => `{ const cv = Element.prototype.checkVisibility; Element.prototype.checkVisibility = function (o) { if (${when}) ${hold}; return cv.call(this, o); }; }`;
+const nthShot = (when, n, hold) => `if (${when}) { let shots = 0; new MutationObserver((ms) => { for (const m of ms) for (const x of m.addedNodes) if (x.nodeName === "STYLE" && x.textContent.includes("data-harness-hide") && ++shots >= ${n}) ${hold}; }).observe(document, { childList: true, subtree: true }); }`;
 const LIMIT_RUNS = (base, solution) => {
-  const { phone, tablet, dark } = LIMIT_AT, hold = LIMIT_HOLD(base);
+  const { phone, tablet, desktop, dark } = LIMIT_AT, hold = LIMIT_HOLD(base);
   return {
     A: { env: {}, traps: {
       long_cells: `if (${phone}) Object.defineProperty(document.documentElement, "scrollWidth", { get() { ${hold}; return 0; } });`,
@@ -1156,10 +1489,13 @@ const LIMIT_RUNS = (base, solution) => {
     C: { env: {}, traps: { long_cells: `if (${phone} && !${dark}) Object.defineProperty(window, "__harnessSurfaces", { configurable: true, get() { ${hold}; return undefined; }, set(v) {} });
 if (${phone} && ${dark}) { const r = document.querySelector(${JSON.stringify(theme.content)}), q = Element.prototype.querySelectorAll; r.querySelectorAll = function (...a) { ${hold}; return q.apply(this, a); }; }
 if (${tablet} && !${dark}) { const set = Element.prototype.setAttribute; Element.prototype.setAttribute = function (n, v) { if (n === "data-harness-text") ${hold}; return set.call(this, n, v); }; }
-if (${tablet} && ${dark}) { let shots = 0; new MutationObserver((ms) => { for (const m of ms) for (const x of m.addedNodes) if (x.nodeName === "STYLE" && x.textContent.includes("data-harness-hide") && ++shots >= 2) ${hold}; }).observe(document, { childList: true, subtree: true }); }` } },
-    D: { env: {}, jobs: 1, traps: { long_cells: `${firstCount(tablet, LIMIT_HOLD(base, "kill"))}\n${firstCount(phone, LIMIT_HOLD(base, "crash"))}` } },
+${nthShot(`${tablet} && ${dark}`, 2, hold)}` } },
+    D: { env: {}, jobs: 1, traps: { long_cells: `${firstCount(tablet, LIMIT_HOLD(base, "kill"))}\n${firstCount(phone, LIMIT_HOLD(base, "crash"))}\n${nthShot(`${desktop} && ${dark}`, 2, LIMIT_HOLD(base, "crash"))}` } },
     E: { env: { HARNESS_READING_LIMIT: "15000" }, jobs: 1, traps: { long_cells: firstCount(`${phone} && !${dark}`, LIMIT_HOLD(base, "stop")) } },
     F: { env: { HARNESS_READING_LIMIT: "60000", HARNESS_RUN_LIMIT: "20000" }, jobs: 1, traps: { long_cells: `addEventListener("load", () => setTimeout(() => ${hold}, 0));` } },
+    G: { env: {}, jobs: 2, traps: { long_cells: firstCount(`${tablet} && !${dark}`, LIMIT_HOLD(base, "kill")) } },
+    H: { env: { HARNESS_READING_LIMIT: "10000", HARNESS_RUN_LIMIT: "45000" }, jobs: 1, traps: { long_cells: `{ const set = Element.prototype.setAttribute; Element.prototype.setAttribute = function (n, v) { if (n === "data-harness-text") ${hold}; return set.call(this, n, v); }; }` } },
+    J: { env: { HARNESS_JOB_START: String(Date.now() - 15_000), HARNESS_JOB_LIMIT: "10000" }, jobs: 1, traps: {} },
   };
 };
 /** The processes below `root` (a run.mjs), each { pid, cmd }. */
@@ -1172,7 +1508,7 @@ function processesBelow(root) {
 }
 const signal = (pids, sig) => { for (const pid of pids) { try { process.kill(pid, sig); } catch {} } };
 async function limitCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-limit-"));
+  const work = await tempDir("limit");
   const problems = [], stopped = new Set();
   try {
     const table = await quietTable(work);
@@ -1198,8 +1534,8 @@ async function limitCheck(goodDir, base) {
       const out = join(work, `out-${name}`);
       try {
         const r = await new Promise((resolve) => {
-          const p = spawn(process.execPath, [join(HERE, "..", "run.mjs"), "--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
-            "--only", "header-title", "--pages", "long_cells", "--jobs", String(spec.jobs ?? 4), "--out", out], { env: quietEnv({ GITHUB_ACTIONS: "true", HARNESS_READING_LIMIT: "30000", ...spec.env }) });
+          const p = inBackground(spawn(process.execPath, [join(HERE, "..", "run.mjs"), "--url", server.url, "--table", join(HERE, "locators.yml"), "--drawn", table, "--labels", join(HERE, "labels.yml"),
+            "--only", "header-title", "--pages", "long_cells", "--jobs", String(spec.jobs ?? 4), "--out", out], { env: quietEnv({ GITHUB_ACTIONS: "true", HARNESS_READING_LIMIT: "30000", ...spec.env }) }));
           child.pid = p.pid;
           let stdout = "", stderr = "";
           p.stdout.on("data", (d) => { stdout += d; });
@@ -1290,9 +1626,16 @@ async function limitCheck(goodDir, base) {
       } else if (name === "D") {
         exit(1);
         const stoppedSteps = (prov?.reading_limit?.stopped ?? []).map((x) => `${reading(x)} ${x.step} ${/^the reading stopped \(/.test(x.why)}`).sort();
-        const want = ["phone dark", "phone light", "tablet dark", "tablet light"].map((x) => `${x} counting ${families[0]} true`);
+        const want = ["desktop dark taking the crops true", ...["phone dark", "phone light", "tablet dark", "tablet light"].map((x) => `${x} counting ${families[0]} true`)];
         if (JSON.stringify(stoppedSteps) !== JSON.stringify(want) || relaunches.length !== 2 || relaunches.some((x) => !/disconnected/.test(x.why)))
-          said(`expected the tablet and phone readings stopped by their crash as they counted ${families[0]}, and the browser relaunched after each kill, got ${JSON.stringify({ stopped: stoppedSteps, relaunches })}`);
+          said(`expected desktop dark stopped by its renderer's crash in its crops, the tablet and phone readings stopped by their crash as they counted ${families[0]}, and the browser relaunched after each kill of the browser, got ${JSON.stringify({ stopped: stoppedSteps, relaunches })}`);
+        // stopped in its crops: its rows, counts, metrics and first crop kept; each shot that failed a crop problem, and
+        // no problem for crops not taken (its crop step had ended)
+        const dd = at("desktop", "dark"), shotFaults = cropFaultsAt(dd);
+        const ddCrops = new Set(metricsAt(dd).filter((x) => x.crop).map((x) => x.crop)).size;
+        if (JSON.stringify(rowsAt(dd)) !== JSON.stringify(pass3) || countsAt(dd).some((x) => x.drawn === "") || uncountedAt(dd).length || !metricsAt(dd).length || ddCrops !== 1
+          || !shotFaults.length || shotFaults.some((x) => !x.family || !/^the shot failed/.test(x.why)) || faultsAt(dd).length)
+          said(`desktop dark: expected its rows, counts and metrics kept, its first crop kept, and each failed shot a crop problem and nothing more, got ${JSON.stringify({ rows: rowsAt(dd), empty: countsAt(dd).filter((x) => x.drawn === "").length, metrics: metricsAt(dd).length, crops: ddCrops, cropFaults: shotFaults.map((x) => `${x.family}: ${x.why.slice(0, 60)}`).slice(0, 4), faults: faultsAt(dd) })}`);
         for (const v of ["tablet", "phone"]) for (const sc of ["light", "dark"]) {
           const f = at(v, sc);
           if (JSON.stringify(rowsAt(f)) !== JSON.stringify(pass3) || countsAt(f).some((x) => x.drawn !== "") || JSON.stringify(uncountedAt(f).map((u) => u.family)) !== "[null]")
@@ -1319,13 +1662,49 @@ async function limitCheck(goodDir, base) {
           || JSON.stringify(cut.map((g) => `${reading(g)} ${g.cause} ${/^the run reached its 20 s time limit \(HARNESS_RUN_LIMIT\) while this reading was settling its page$/.test(g.why)}`)) !== '["desktop light run limit true"]'
           || !prov?.run_limit?.deadline || given.some((g) => Date.parse(g.at) > Date.parse(prov.run_limit.deadline) + 2000))
           said(`expected the first long_cells reading given up at the run's limit (before its own) at the deadline, the rest not started (their checks errors naming the run's limit, their counts not taken), the features run, and the run over within its limit and the closes, got ${JSON.stringify({ given: steps, at: given.map((g) => g.at), deadline: prov?.run_limit?.deadline, notStarted: unstarted.map(reading), seconds })}`);
+      } else if (name === "G") {
+        exit(1);
+        const stoppedG = (prov?.reading_limit?.stopped ?? []).map((x) => `${x.family === "page" ? reading(x) : x.family} ${/^the reading stopped \(/.test(x.why)}`);
+        if (!stoppedG.includes("tablet light true") || stoppedG.length > 2 || stoppedG.some((x) => !x.endsWith(" true")) || (prov?.reading_limit?.at_limit ?? []).length
+          || relaunches.length !== 1 || !/disconnected/.test(relaunches[0]?.why ?? "") || notStarted.length)
+          said(`expected tablet light and the reading beside it stopped by the crash, the browser relaunched once, and no reading given up at a limit or not started, got ${JSON.stringify({ stopped: stoppedG, atLimit: (prov?.reading_limit?.at_limit ?? []).length, relaunches, notStarted: notStarted.map(reading) })}`);
+        for (const sc of ["light", "dark"]) {
+          const f = at("phone", sc);
+          if (JSON.stringify(rowsAt(f)) !== JSON.stringify(pass3) || countsAt(f).length !== families.length || countsAt(f).some((x) => x.drawn === "") || !metricsAt(f).length)
+            said(`phone ${sc}: expected it to run, after the relaunch, as on the good site, got ${JSON.stringify({ rows: rowsAt(f), counts: countsAt(f).length, empty: countsAt(f).filter((x) => x.drawn === "").length, metrics: metricsAt(f).length })}`);
+        }
+      } else if (name === "H") {
+        exit(0);
+        const breaker = prov?.reading_limit?.metrics_breaker;
+        const tripped = (breaker?.tripped_by ?? []).map((x) => `${reading(x)} ${x.step}`), skipped = (breaker?.skipped ?? []).map(reading);
+        const wantSteps = ["desktop dark reading limit reading the fonts true", "desktop light reading limit reading the fonts true"];
+        if (JSON.stringify(steps) !== JSON.stringify(wantSteps) || JSON.stringify(tripped) !== JSON.stringify(["desktop light reading the fonts", "desktop dark reading the fonts"])
+          || JSON.stringify(skipped) !== JSON.stringify(["tablet light", "tablet dark", "phone light", "phone dark"]) || !/^\d{4}-.*Z$/.test(breaker?.opened ?? "") || breaker?.threshold !== 2 || notStarted.length || seconds > 45)
+          said(`expected the two desktop readings given up in their fonts step, the metrics breaker opened by them, and the four after left to their checks and counts, within the run's 45 s, got ${JSON.stringify({ steps, breaker, notStarted: notStarted.length, seconds })}`);
+        if (rows.some((x) => x.result === "error") || counts.some((x) => x.drawn === "") || (prov?.drawn?.uncounted ?? []).length)
+          said(`expected every check run and every count taken, got ${JSON.stringify({ errors: rows.filter((x) => x.result === "error").length, empty: counts.filter((x) => x.drawn === "").length, uncounted: (prov?.drawn?.uncounted ?? []).length })}`);
+        const desk = (x) => page(x) && x.viewport === "desktop", rest = (x) => page(x) && x.viewport !== "desktop";
+        const runFaults = (prov?.metrics?.faults ?? []).filter((x) => x.page === null), runCropFaults = (prov?.metrics?.crops?.faults ?? []).filter((x) => x.page === null);
+        if (!metricsAt(desk).length || metricsAt(rest).length || faultsAt(rest).length || cropFaultsAt(rest).length
+          || runFaults.length !== 1 || runFaults[0].kind !== "measures" || !/^the metrics breaker opened at .*, so 4 page reading\(s\) after took their checks and counts alone: they have no metrics rows, and do not tie to counts\.csv$/.test(runFaults[0].why)
+          || runCropFaults.length !== 1 || !/, so 4 page reading\(s\) after took their checks and counts alone: none of their surfaces is cropped$/.test(runCropFaults[0].why)
+          || !r.stdout.includes("The metrics breaker opened at") || !r.stdout.includes("::warning title=Style metrics problems::"))
+          said(`expected the desktop readings' metrics rows kept, none for the four after, and one metrics problem and one crop problem for the run, named in the summary and warned of, got ${JSON.stringify({ desktop: metricsAt(desk).length, rest: metricsAt(rest).length, restFaults: faultsAt(rest), runFaults: runFaults.map((x) => x.why), runCropFaults: runCropFaults.map((x) => x.why) }).slice(0, 600)}`);
+      } else if (name === "J") {
+        exit(1);
+        const words = "not run: the run had reached the job's 10 s limit from its start (HARNESS_JOB_LIMIT) before this reading began";
+        const rl = prov?.run_limit;
+        if (notStarted.length !== 8 || notStarted.some((x) => x.why !== words) || rows.some((x) => x.result !== "error" || x.detail !== words) || given.length
+          || rl?.deadline_by !== "job" || !rl?.job?.start || rl?.job?.seconds !== 10 || Date.parse(rl.deadline) !== Date.parse(rl.job.start) + 10_000 || seconds > 60
+          || prov?.environment?.browser?.build !== null)
+          said(`expected no reading started, each naming the job's limit, no browser launched, and provenance to record the job's start and its deadline, got ${JSON.stringify({ notStarted: notStarted.length, why: notStarted[0]?.why, given: given.length, browser: prov?.environment?.browser?.build, runLimit: rl && { by: rl.deadline_by, job: rl.job, deadline: rl.deadline }, seconds })}`);
       }
     }
   } finally {
     signal([...stopped], "SIGKILL");
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
-  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's readings given up on the good site built for ${base}: a page that stops answering in the checks or the counts (exit 1) or in a step only the metrics need (exit 0), a crash, a browser that stops answering, and the run's limit: each reading settled by its step, the browser relaunched, and the run ended${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
+  console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs's readings given up on the good site built for ${base}: a page that stops answering in the checks or the counts (exit 1) or in a step only the metrics need (exit 0, on every page too, past the metrics breaker), a crash (in the counts or the crops, one reading at a time or two), a browser that stops answering, the run's limit and the job's: each reading settled by its step, the browser relaunched, and the run ended${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
   return problems;
 }
@@ -1382,14 +1761,14 @@ function serveBreaking(dir, base, refused, hooks = {}) {
   })));
 }
 const runMjsAsync = (args, env) => new Promise((resolve) => {
-  const p = spawn(process.execPath, [join(HERE, "..", "run.mjs"), ...args], { env });
+  const p = inBackground(spawn(process.execPath, [join(HERE, "..", "run.mjs"), ...args], { env }));
   let stdout = "", stderr = "";
   p.stdout.on("data", (d) => { stdout += d; });
   p.stderr.on("data", (d) => { stderr += d; });
   p.on("close", (status) => resolve({ status, stdout, stderr }));
 });
 async function brokenFontCheck(goodDir, base) {
-  const work = await mkdtemp(join(tmpdir(), "harness-selftest-broken-"));
+  const work = await tempDir("broken");
   const problems = [];
   let server = null;
   try {
@@ -1498,7 +1877,7 @@ async function brokenFontCheck(goodDir, base) {
       problems.push(`expected the reading whose first load timed out on a held font to load again with no fonts problem and the font hashed, chain-a and chain-b hashed, and late-e not waited for, got ${JSON.stringify({ exit: r2.status, faults: fonts2.map((x) => x.why), files: files2 }).slice(0, 400)}`);
   } finally {
     await server?.close();
-    await rm(work, { recursive: true, force: true });
+    await removeTemp(work);
   }
   console.log(`${problems.length ? "FAIL" : "ok  "} run.mjs on the good site built for ${base}, served by the self-test: fonts whose answer breaks, never comes or is still on its way at the wait's end (a 204 navigation and a frame's leave it the reading's) are fonts problems, named; a 302, 307 or 308, a 404, a font that came while the harness waited (one asked for in its pause too), a frame's fonts, a long-poll, failing fetches and a font left behind by a page loaded again are none, and the wait ends when its fonts are in${problems.length ? `, ${problems.length} mismatch(es)` : ""}`);
   for (const p of problems) console.log(`       ${p}`);
@@ -1508,7 +1887,8 @@ async function brokenFontCheck(goodDir, base) {
 const labels = YAML.parse(await readFile(join(HERE, "labels.yml"), "utf8"));
 const table = await readTable(join(HERE, "locators.yml"), theme.side);
 const drawn = await readDrawn(join(HERE, "drawn.yml"), theme.side);
-const work = await mkdtemp(join(tmpdir(), "harness-selftest-"));
+await sweepTemps();
+const work = await tempDir("sites");
 let bad = 0;
 try {
   if (!write) {
@@ -1550,7 +1930,7 @@ try {
     }
   }
 } finally {
-  await rm(work, { recursive: true, force: true });
+  await removeTemp(work);
 }
 if (!write) console.log(bad ? "the self-test failed: the harness does not read its fixtures as expected" : "the self-test passed");
 if (!write && !bad) annotate("notice", [`self-test passed: both fixture sites read as expected at ${BASES.join(" and ")}, their rows, their drawn counts, their metrics and their crops`]);

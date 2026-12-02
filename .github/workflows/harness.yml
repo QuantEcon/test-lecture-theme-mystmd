@@ -10,7 +10,9 @@
 # labels or the fonts that could not be read, a metrics.csv that could not be written, metrics that do not tie to the
 # counts) never fails it: it is a warning on the run, and is in provenance.json and the step summary
 # (QuantEcon/project-theme-parity#80, the owner's answer on 2026-11-28). Nor does a problem with the crops (a shot that
-# failed, a crop that could not be written, a family id refused as a path): the same ruling, applied to the crops. Its
+# failed, a crop that could not be written, a family id refused as a path): the same ruling, applied to the crops. Nor
+# does a page that stalls in a step only the metrics need, on every page: past two readings given up there, the
+# metrics breaker leaves each reading after to its checks and counts, so none is lost to the run's deadline. Its
 # rows, counts, metrics and crops (_harness/) are uploaded as this run's `harness` artefact either way, on a pull
 # request too, and the deploy job puts them on the site, under /_harness/, only when this job succeeded, so a problem
 # with the metrics or the crops never holds them back. The rendered checks' step summary and notices on the run say
@@ -39,10 +41,11 @@ jobs:
     # between passes (QuantEcon/project-theme-parity#80, decision 5); provenance.json records the image each run had,
     # and the fonts the measured text rendered with, since font packages can still move within one label
     runs-on: ubuntu-26.04
-    # the rendered checks end within their run's time limit, 25 minutes from their start (HARNESS_RUN_LIMIT), each
-    # reading within its own (6 minutes, HARNESS_READING_LIMIT), with a crashed or stuck browser relaunched; with about
-    # 3 minutes to set up, the self-test (7 on the mystmd corpus, 12 allowed) and a minute to settle, write and upload,
-    # the job ends inside this limit, with the rows uploaded, whatever a page does
+    # the rendered checks end by their deadline: 25 minutes from their own start (HARNESS_RUN_LIMIT), and no later than
+    # 40 minutes from the job's start (HARNESS_JOB_LIMIT, from HARNESS_JOB_START, which the first step notes), however
+    # long the setup and the self-test took; each reading within its own limit (6 minutes, HARNESS_READING_LIMIT), with
+    # a crashed or stuck browser relaunched; with a minute to settle, write and upload, the job ends inside this limit,
+    # with the rows uploaded, whatever a page does
     timeout-minutes: 45
     permissions:
       contents: read
@@ -50,6 +53,12 @@ jobs:
       run:
         working-directory: tests/harness
     steps:
+      # the job's start, in ms since the epoch, from which the rendered checks' deadline counts (HARNESS_JOB_START, set
+      # on that step alone): before the checkout, so the setup and the self-test count too
+      - name: Note the job's start
+        working-directory: .
+        run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v7
 
       # The engine is shared by copy (everything but theme.mjs, locators.yml and the fixtures), so it is compared with
@@ -124,11 +133,19 @@ jobs:
           cache: npm
           cache-dependency-path: tests/harness/package-lock.json
 
-      # @playwright/test is pinned by package-lock.json; `playwright install` fetches the Chromium build that version names
+      # @playwright/test is pinned by package-lock.json; `playwright install` fetches the Chromium build that version names.
+      # --with-deps installs its system libraries with apt, whose sources on the runner have answered 403 for a moment
+      # (packages.microsoft.com, mystmd's push run 45911106297, 2026-11-26), so the install is tried three times, 30 s
+      # and then 60 s apart
       - name: Install the harness and its browser
         run: |
           npm ci --no-fund --no-audit
-          npx playwright install --with-deps chromium
+          for try in 1 2 3; do
+            if npx playwright install --with-deps chromium; then break; fi
+            if [ "$try" = 3 ]; then echo "::error::npx playwright install --with-deps chromium failed three times"; exit 1; fi
+            echo "::warning::npx playwright install --with-deps chromium failed (try $try of 3); trying again in $((try * 30)) s"
+            sleep $((try * 30))
+          done
 
       - name: Download the built site
         uses: actions/download-artifact@v8
@@ -144,6 +161,8 @@ jobs:
           HARNESS_BASE_PATH: ${{ inputs.base-path }}
           # the pull request's head, not the merge commit GITHUB_SHA names on a pull request
           HARNESS_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          # the job's start, so the run's deadline holds the job inside its 45 minutes whatever came before
+          HARNESS_JOB_START: ${{ env.JOB_STARTED_MS }}
         run: node run.mjs --dir "$RUNNER_TEMP/site" --base-path "$HARNESS_BASE_PATH" --out "$GITHUB_WORKSPACE/_harness"
 
       - name: Upload the rows and crops (_harness/)

@@ -618,14 +618,15 @@ const size = (r) => `${Math.round(r.width * 100) / 100}x${Math.round(r.height * 
  * one whose visible text holds one of VOLATILE, nor for one its ancestors clip whole: each such row is `excluded`. A
  * family whose id is not CROP_FAMILY's is refused: its rows get no crop, and it is a crop problem. So is a shot that
  * fails or a file that cannot be written; a web font still loading (none of the reading's surfaces is cropped), a shot
- * that times out (the reading's crops stop there), and a reading or a run past its budget (`deadline`, the run's) are
- * one crop problem for the reading's surfaces not cropped (family null). Never a throw. `shotTimeout` is each shot's
- * limit (the self-test shortens it). Resolves to { files: [{ path, sha256, bytes, family, page, viewport, scheme, box?,
- * shown? }], excluded: [{ page, viewport, scheme, family, n, why }], faults, ms }. `signal` is the reading's: `out`, set
+ * that times out (the reading's crops stop there), and a reading or a run past its budget (`budget`, the reading's,
+ * READING_BUDGET ms; `deadline`, the run's) are one crop problem for the reading's surfaces not cropped (family null).
+ * Never a throw. `shotTimeout` is each shot's limit and `budget` the reading's (the self-test shortens them). Resolves
+ * to { files: [{ path, sha256, bytes, family, page, viewport, scheme, box?, shown? }], excluded: [{ page, viewport,
+ * scheme, family, n, why }], faults, ms }. `signal` is the reading's: `out`, set
  * here, is what the step has done so far; once `aborted` (the reading given up at its time limit, which keeps `out` as
  * it then stands), the step takes no further shot, and a file it wrote meanwhile is removed, as no row will name it.
  */
-export async function cropReading(page, { plan, where, content, dir, buildInfo = false, deadline = Infinity, shotTimeout = SHOT_TIMEOUT, signal = {} }) {
+export async function cropReading(page, { plan, where, content, dir, buildInfo = false, deadline = Infinity, shotTimeout = SHOT_TIMEOUT, budget = READING_BUDGET, signal = {} }) {
   const started = Date.now();
   const out = { files: [], excluded: [], faults: [], ms: 0 };
   signal.out = out;
@@ -669,7 +670,7 @@ export async function cropReading(page, { plan, where, content, dir, buildInfo =
       if (volatile[i]) { for (const r of rows) exclude(r, `volatile: ${volatile[i]}`); continue; }
       if (volatile[i] === null) { fault(owner.family, owner.n, "the surface's element has left the page, so it is not cropped"); continue; }
       if (signal.aborted) break;
-      stop ??= Date.now() > deadline ? "the run's crop budget is spent" : Date.now() - started > READING_BUDGET ? `the reading's ${READING_BUDGET / 1000} s for its crops are spent` : null;
+      stop ??= Date.now() > deadline ? "the run's crop budget is spent" : Date.now() - started > budget ? `the reading's ${budget / 1000} s for its crops are spent` : null;
       if (stop) { left++; continue; }
       let buf, handle = null, clip = null, lifted = 0;
       try {

@@ -28,13 +28,18 @@
 // (no page-wide checks, and so no counts or metrics), --quiet.
 // HARNESS_CHROMIUM=<path> runs another Chromium build than the one Playwright installed. HARNESS_CROP_BUDGET=<ms> sets the
 // run's crop budget (15 minutes): past it, from the run's start, no crop is taken. HARNESS_READING_LIMIT=<ms> sets each
-// reading's time limit (6 minutes) and HARNESS_RUN_LIMIT=<ms> the run's (25 minutes from its start), each a whole number
-// of ms from 10000 to 2700000 (another value is refused, and provenance.json says so). A reading past its limit, or
-// stopped by an error (a page or browser that crashed), is given up and keeps what it had done; a reading not started
-// by the run's limit is not started; so a run always ends, writes its files and summarises. A check not run is an
-// error row and a count not taken an empty count with its uncounted entry (exit 1, as for any check that could not run
-// and any count that could not be taken); metrics and crops not taken are a metrics or crop problem, a warning. A
-// browser that crashed, or stopped answering, is relaunched for the readings still to start.
+// reading's time limit (6 minutes) and HARNESS_RUN_LIMIT=<ms> the run's (25 minutes from its start); where
+// HARNESS_JOB_START gives the job's start (ms since the epoch: harness.yml sets it), the run's deadline is also no later
+// than HARNESS_JOB_LIMIT=<ms> from it (40 minutes), whichever comes first. Each limit is a whole number of ms from 10000
+// to 2700000, in decimal digits (another value is refused, and provenance.json says so). A reading past its limit, or
+// stopped by an error (a page or browser that crashed, a browser that disconnected or stopped answering), is given up
+// and keeps what it had done; a reading not started by the deadline is not started; so a run always ends, writes its
+// files and summarises. A check not run is an error row and a count not taken an empty count with its uncounted entry
+// (exit 1, as for any check that could not run and any count that could not be taken); metrics and crops not taken are
+// a metrics or crop problem, a warning. Once two page readings have been given up at their limit in a step only the
+// metrics need, the metrics breaker leaves every page reading after to its checks and counts, one metrics problem and
+// one crop problem for the run, so a stall there on every page never costs a check or a count. A browser that crashed,
+// or stopped answering, is relaunched for the readings still to start.
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -44,7 +49,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { toCsv, toCountsCsv, toMetricsCsv, sanitiseMetricRows, CHECKS, RESULTS, SCHEMES } from "./lib/csv.mjs";
-import { runChecks, timeLimits } from "./lib/engine.mjs";
+import { runChecks, runDeadline } from "./lib/engine.mjs";
 import { CROP_SHOT, CROP_STYLE, KEY_KINDS, KEY_RULES, VOLATILE, clearCrops, cropBudget, cropDigest, fingerprint, sourceLabels, tieOf } from "./lib/visual.mjs";
 import YAML from "yaml";
 import { readDrawn, readTable } from "./lib/table.mjs";
@@ -201,15 +206,23 @@ async function main() {
 
   const started = new Date();
   let done = 0;
-  const limits = timeLimits();
-  const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, givenUp, notStarted, relaunches, browserVersion } = await runChecks({
+  // the run's deadline: its limit from its start, or the job's from the job's start (harness.yml), the nearer
+  const deadline = runDeadline(runStart), limits = deadline.limits;
+  const { rows, counts, uncounted, metrics, faults, fonts, crops: cropReadings, givenUp, notStarted, relaunches, breaker, browserVersion } = await runChecks({
     theme, table, drawn: counting ? drawn : null, site, order, pages, jobs: o.jobs, only: o.only, pageChecks: o.pageChecks, metrics: measuring, labels,
     crops: cropping ? { dir: cropDir, deadline: Date.now() + budget } : null,
-    deadline: runStart + limits.run.ms,
+    deadline: deadline.at, deadlineWords: deadline.words,
     // a reading given up, or not started, says so on its line, with why (the step it was in)
     onTask: (what, r, g) => { done++; if (!o.quiet) console.error(`[${done}] ${what}: ${r.map((x) => `${x.check} ${x.result}`).join(", ")}${g ? ` (${g.cause ? `given up: ${g.why}${closedWords(g.closed)}` : g.why})` : ""}`); },
   });
-  const limitLines = limitSummary(limits, givenUp, notStarted, relaunches);
+  const limitLines = limitSummary(deadline, givenUp, notStarted, relaunches, breaker);
+  // the metrics breaker: the page readings it left to their checks and counts are one metrics problem for the run, and
+  // one crop problem
+  if (breaker?.skipped.length) {
+    const words = `${breakerWords(breaker, false)}, so ${breaker.skipped.length} page reading(s) after took their checks and counts alone`;
+    runFault("measures", `${words}: they have no metrics rows, and do not tie to counts.csv`);
+    if (cropsTried) cropFault(`${words}: none of their surfaces is cropped`);
+  }
   const buildInfo = await buildInfoCommit(site.url + theme.pagePath(theme.buildInfoPage));
   await server?.close();
 
@@ -335,7 +348,8 @@ async function main() {
     page_viewports: PAGE_VIEWPORTS,
     schemes: theme.schemeHow,
     playwright,
-    browser: `chromium ${browserVersion}`,
+    // null where the deadline had passed before the browser's launch
+    browser: browserVersion ? `chromium ${browserVersion}` : null,
     node: process.version,
     started: started.toISOString().replace(/\.\d+Z$/, "Z"),
     finished: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
@@ -347,15 +361,31 @@ async function main() {
     reading_limit: {
       seconds: limits.reading.ms / 1000,
       refused: limits.reading.refused,
-      rule: `a reading (a feature in one scheme, or a page at one viewport in one scheme) is given up after ${limits.reading.ms / 1000} s (HARNESS_READING_LIMIT, a whole number of ms from 10000 to 2700000), or when the run's limit comes first, or when it stops on an error (a page or browser that crashed), keeping what it had done: a check it had not run is an error row, a count it had not taken an empty count (with drawn.uncounted's entry), and, where it had counted any, the measures, the body text, the fonts and the crops it had not taken a metrics or crop problem`,
+      rule: `a reading (a feature in one scheme, or a page at one viewport in one scheme) is given up after ${limits.reading.ms / 1000} s (HARNESS_READING_LIMIT, a whole number of ms from 10000 to 2700000, in decimal digits), or when the run's deadline comes first, or when it stops on an error (a page or browser that crashed, or a browser that disconnected or did not open its context or page in 30 s), keeping what it had done: a check it had not run is an error row, a count it had not taken an empty count (with drawn.uncounted's entry), and, where it had counted any, the measures, the body text, the fonts and the crops it had not taken a metrics or crop problem`,
       at_limit: givenUp.filter((x) => x.cause !== "error"),
       stopped: givenUp.filter((x) => x.cause === "error"),
+      // the metrics breaker: null without metrics
+      metrics_breaker: breaker ? {
+        rule: `once ${breaker.threshold} page readings have been given up at their own time limit in a step only the metrics need (measuring a family, reading the body text, reading the fonts, taking the crops), each page reading after takes its checks and counts alone, with no metrics or crops, so such a stall on every page never costs the run its later readings' checks and counts; one metrics problem and one crop problem for the run say so`,
+        threshold: breaker.threshold,
+        tripped_by: breaker.trippedBy,
+        opened: breaker.opened,
+        skipped: breaker.skipped,
+      } : null,
     },
     run_limit: {
       seconds: limits.run.ms / 1000,
       refused: limits.run.refused,
-      deadline: new Date(runStart + limits.run.ms).toISOString(),
-      rule: `no reading starts later than ${limits.run.ms / 1000} s from the run's start (HARNESS_RUN_LIMIT, a whole number of ms from 10000 to 2700000), and none runs past it: a reading not started has its checks as error rows and its counts not taken; the browser is relaunched for the readings still to start when it crashed, a reading's context did not close in 10 s, or two readings in a row were given up at their limit`,
+      // the job's start (HARNESS_JOB_START, which harness.yml sets) and its limit: the deadline is the nearer of the two
+      job: {
+        start: deadline.job.start === null ? null : new Date(deadline.job.start).toISOString(),
+        start_refused: deadline.job.refused,
+        seconds: limits.job.ms / 1000,
+        refused: limits.job.refused,
+      },
+      deadline: new Date(deadline.at).toISOString(),
+      deadline_by: deadline.by,
+      rule: `no reading starts later than ${limits.run.ms / 1000} s from the run's start (HARNESS_RUN_LIMIT), or than ${limits.job.ms / 1000} s from the job's start where harness.yml gives it (HARNESS_JOB_LIMIT, from HARNESS_JOB_START), whichever comes first (each limit a whole number of ms from 10000 to 2700000, in decimal digits), and none runs past it: a reading not started has its checks as error rows and its counts not taken; a reading's time left is counted after any wait for a relaunch; the browser is relaunched for the readings still to start when it crashed, a reading's context did not close in 10 s, its context or page did not open in 30 s, or two readings in a row on it were given up at their limit, never past the deadline, and the old browser is closed once its last reading ends`,
       not_started: notStarted,
       relaunches,
     },
@@ -438,15 +468,24 @@ async function main() {
 /** Whether a given-up reading's browser context closed, in words (null: it had none yet). */
 const closedWords = (closed) => (closed === false ? "; its browser context did not close" : closed === null ? "; it had no browser context yet" : "");
 
-/** The time limits, the readings given up or not started, and the browser's relaunches, for the summary. */
-function limitSummary(limits, givenUp, notStarted, relaunches) {
+/** The metrics breaker's opening, in words: with the readings that opened it, or (`which` false) without. */
+const breakerWords = (b, which = true) => `the metrics breaker opened at ${b.opened}, after ${b.trippedBy.length} page reading(s) were given up at their time limit in a step only the metrics need${which ? ` (${b.trippedBy.slice(0, 4).map((x) => `${x.page} ${x.viewport} ${x.scheme}, ${x.step}`).join("; ")}${b.trippedBy.length > 4 ? "; …" : ""})` : ""}`;
+
+/** The time limits, the readings given up or not started, the browser's relaunches and the metrics breaker, for the summary. */
+function limitSummary(deadline, givenUp, notStarted, relaunches, breaker) {
+  const limits = deadline.limits;
   const who = (x) => `${x.family === "page" ? x.page : `${x.family} (on ${x.page})`} ${x.viewport} ${x.scheme}`;
-  const set = `each reading ${limits.reading.ms / 1000} s (HARNESS_READING_LIMIT${limits.reading.refused != null ? `; ${JSON.stringify(limits.reading.refused)} refused` : ""}), the run ${limits.run.ms / 1000} s (HARNESS_RUN_LIMIT${limits.run.refused != null ? `; ${JSON.stringify(limits.run.refused)} refused` : ""})`;
+  const refused = (l) => (l.refused != null ? `; ${JSON.stringify(l.refused)} refused` : "");
+  const job = deadline.job.start !== null ? `, and no later than ${limits.job.ms / 1000} s from the job's start at ${new Date(deadline.job.start).toISOString().replace(/\.\d+Z$/, "Z")} (HARNESS_JOB_LIMIT${refused(limits.job)})`
+    : deadline.job.refused != null ? ` (HARNESS_JOB_START ${JSON.stringify(deadline.job.refused)} refused)` : "";
+  const set = `each reading ${limits.reading.ms / 1000} s (HARNESS_READING_LIMIT${refused(limits.reading)}), the run ${limits.run.ms / 1000} s (HARNESS_RUN_LIMIT${refused(limits.run)})${job}`;
   if (!givenUp.length && !notStarted.length && !relaunches.length) return [`Time limits: ${set}. Every reading finished, and the browser was not relaunched.`];
+  const skipped = breaker?.skipped ?? [];
   return [`Time limits: ${set}.`,
     ...(givenUp.length ? [`${givenUp.length} reading(s) given up, each keeping what it had done:`, ...givenUp.map((x) => `- ${who(x)}: ${x.why}${closedWords(x.closed)}`)] : []),
     ...(notStarted.length ? [`${notStarted.length} reading(s) not started: ${notStarted[0].why.replace(/^not run: /, "")}: ${notStarted.slice(0, 12).map(who).join("; ")}${notStarted.length > 12 ? "; …" : ""}`] : []),
-    ...(relaunches.length ? [`The browser relaunched ${relaunches.length} time(s): ${relaunches.map((x) => x.why).join("; ")}.`] : [])];
+    ...(relaunches.length ? [`The browser relaunched ${relaunches.length} time(s): ${relaunches.map((x) => x.why).join("; ")}.`] : []),
+    ...(breaker?.opened ? [`The ${breakerWords(breaker).replace(/^the /, "")}: ${skipped.length} page reading(s) after took their checks and counts alone${skipped.length ? `: ${skipped.slice(0, 12).map((x) => `${x.page} ${x.viewport} ${x.scheme}`).join("; ")}${skipped.length > 12 ? "; …" : ""}` : ""}.`] : [])];
 }
 
 /** A problem with the metrics or the crops, in words. */
@@ -570,7 +609,7 @@ function metricsSummary(metrics, tie, faults, provenance, drawn) {
     `Keys: ${kinds.join(", ")}; none, so paired by n: ${e.key}.`,
     `Empty values: text ${e.text} (no visible text), overflow ${e.overflow} (an inline box), body text ${e.body_text}${noBody.length ? ` (${noBody.slice(0, 6).join("; ")}${noBody.length > 6 ? "; …" : ""})` : ""}, every measure ${e.measures}.`,
     faults.length ? `Metrics problems: ${faults.length} (${Object.entries(faultCounts(faults)).filter(([k, n]) => n || ["measures", "key", "body text"].includes(k)).map(([k, n]) => `${k} ${n}`).join(", ")}): ${faults.slice(0, 6).map(faultWords).join("; ")}${faults.length > 6 ? "; …" : ""}` : "Metrics problems: none (every surface measured and keyed, every body text read).",
-    `Environment: ${env.runner.image_os ?? "no runner image"} ${env.runner.image_version ?? ""}`.trimEnd() + `${env.os_release ? `, ${env.os_release}` : ""}, chromium ${env.browser.build}${env.maths.mathjax.length ? `, MathJax ${env.maths.mathjax.join(", ")}` : ""}${env.maths.katex.length ? `, KaTeX ${env.maths.katex.join(", ")}` : ""}; fonts ${String(f.fingerprint ?? "").slice(0, 12) || "unread"} (${f.rendered.length} rendered, ${f.files.length} font files in the main frames${f.frame_files.length ? `, ${f.frame_files.length} in frames, not fingerprinted` : ""}${f.unread ? `, ${f.unread} reading(s) unread` : ""}${f.installed ? `; installed ${f.installed.count} in ${f.installed.files} files, hashed in ${f.installed.seconds} s, ${f.installed.sha256.slice(0, 12)}` : "; no installed fonts listed"}).`,
+    `Environment: ${env.runner.image_os ?? "no runner image"} ${env.runner.image_version ?? ""}`.trimEnd() + `${env.os_release ? `, ${env.os_release}` : ""}, chromium ${env.browser.build ?? "not launched"}${env.maths.mathjax.length ? `, MathJax ${env.maths.mathjax.join(", ")}` : ""}${env.maths.katex.length ? `, KaTeX ${env.maths.katex.join(", ")}` : ""}; fonts ${String(f.fingerprint ?? "").slice(0, 12) || "unread"} (${f.rendered.length} rendered, ${f.files.length} font files in the main frames${f.frame_files.length ? `, ${f.frame_files.length} in frames, not fingerprinted` : ""}${f.unread ? `, ${f.unread} reading(s) unread` : ""}${f.installed ? `; installed ${f.installed.count} in ${f.installed.files} files, hashed in ${f.installed.seconds} s, ${f.installed.sha256.slice(0, 12)}` : "; no installed fonts listed"}).`,
     `Web fonts rendered: ${[...new Set(f.rendered.filter((x) => x.endsWith(", web")).map((x) => x.replace(/ \(.*$/, "")))].join(", ") || "none"}.`,
   ];
 }
@@ -629,9 +668,12 @@ function countsSummary(counts, uncounted, drawn, pages) {
     return `${f.id} ${at.reduce((n, c) => n + c.drawn, 0)}/${at.reduce((n, c) => n + c.shown, 0)}`;
   });
   const where = (u) => `${u.page} ${u.viewport} ${u.scheme}${u.family ? ` ${u.family}` : ""}: ${u.why}`;
+  // each uncounted entry is a whole page reading (family null) or one family's count in a reading that took others
+  const whole = uncounted.filter((u) => !u.family).length, single = uncounted.length - whole;
+  const from = [whole ? `${whole} page reading(s) with no count taken` : "", single ? `${single} count(s) of one family not taken (a selector that threw, or a reading given up part-way through its counts)` : ""].filter(Boolean).join(" and ");
   return [
     `counts.csv: ${counts.length} rows: ${pages.length} pages × ${PAGE_VIEWPORTS.length * SCHEMES.length} readings × ${drawn.counted.length} families counted (${drawn.families.length - drawn.counted.length} not counted: ${why || "none"}); table ${drawn.source.path}@${drawn.source.commit.slice(0, 7)}, ${drawn.source.side} side${drawn.corrections.length ? `, ${drawn.corrections.length} correction(s)` : ""}.`,
-    empty.length ? `Empty counts: ${empty.length}, from ${uncounted.length} reading(s) not taken: ${uncounted.slice(0, 8).map(where).join("; ")}${uncounted.length > 8 ? "; …" : ""}` : "Empty counts: none.",
+    empty.length ? `Empty counts: ${empty.length}, from ${from}: ${uncounted.slice(0, 8).map(where).join("; ")}${uncounted.length > 8 ? "; …" : ""}` : "Empty counts: none.",
     varying.length ? `Counts that differ between a page's readings: ${varying.length}: ${varying.slice(0, 12).join("; ")}${varying.length > 12 ? "; …" : ""}` : "Every page's counts agree at all its readings.",
     `Drawn/shown over the pages at desktop in light: ${totals.join(", ")}.`,
   ];
