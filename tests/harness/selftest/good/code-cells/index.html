@@ -21,7 +21,8 @@ article main h1{margin:0;height:40px;font-size:32px;line-height:40px}</style></h
 <body>
 <div><ul><li><button type="button" class="qe-toc-toggle" aria-label="Table of contents">toc</button></li>
 <li><button aria-label="Change contrast">contrast</button></li>
-<li><button aria-label="Downloads">downloads</button></li></ul></div>
+<li><button aria-label="Downloads">downloads</button></li>
+<li><button type="button" aria-label="Download PDF">pdf</button></li></ul></div>
 <article class="article content"><main>
 <div aria-label="Book title"><a href="../">Self-test Lectures</a></div><h1 class="pt-12 m-0">3<!-- -->. <!-- -->Code cells</h1><!-- the metrics: the body text, a paragraph in one of the theme's prose blocks -->
 <div class="prose-qetext-light"><p>A paragraph of lecture text, long enough to measure, with <a href="../">a link</a>.</p></div><!-- the drawn counts: two cells; the first has the id-less toolbar block and the empty outputs container the theme
@@ -51,6 +52,8 @@ document.querySelector('button[aria-label="Change contrast"]').addEventListener(
   document.documentElement.classList.add(dark ? "dark" : "light");
   localStorage.setItem("myst:theme", dark ? "dark" : "light");
 });</script>
+<script>/* a working "Download PDF", as theme v4.0.0-rc.1 draws it: the click prints the page */
+document.querySelector('button[aria-label="Download PDF"]').addEventListener("click", () => window.print());</script>
 <script>/* the Downloads menu as theme v3.2.1 draws it: Radix menu items with no link, shown only while the menu is open,
    each fetching its file when selected and saving it through a hidden a[download] made for the moment. Both answer 200: the book PDF and this page's notebook */
 (function () {
