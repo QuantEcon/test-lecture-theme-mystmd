@@ -19,9 +19,10 @@ article main p{font-size:18px} .qe-collapse--input .qe-collapse__body{max-height
 <p>An undefined macro: <span class="text-yellow-600" title="Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true" data-slot="icon" width="1rem" height="1rem" class="inline mr-1"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 3.75h.008v.008H12v-.008Z"></path></svg>\foo</span> in a sentence.</p>
 <pre title="Unexpected character: '\' at position 74"><span class="text-red-500">Unexpected character: '\' at position 74</span></pre>
 <!-- the same two errors as theme v4.0.0-rc.1 draws them (@myst-theme 2.x): the display error's text in a span.text-myst-error,
-     the inline one's InlineError a span.text-myst-warning-text; the markers read both forms -->
+     the inline one's InlineError a span.text-myst-warning-text; the markers read both forms. The display message is no
+     longer than the first, so the page still fits a phone's 390px -->
 <p>Another undefined macro: <span class="text-myst-warning-text" title="Undefined control sequence: \baz at position 1: \baz">\baz</span> in a sentence.</p>
-<pre title="Expected group after '^' at end of input: x^"><span class="text-myst-error">Expected group after '^' at end of input: x^</span></pre>
+<pre title="Expected group at end of input: x^"><span class="text-myst-error">Expected group at end of input: x^</span></pre>
 <!-- the drawn counts: a solution drawn and hidden by a style, drawn 1 and shown 0 -->
 <aside id="selftest-ex-1" class="myst-exercise"><div class="myst-exercise-header"><div class="myst-exercise-title"><a href="#selftest-ex-1" title="Link to this Exercise">Exercise<!-- --> <!-- -->1</a></div></div><div class="myst-exercise-body"><p>Show that it holds.</p></div></aside>
 <aside class="myst-exercise" style="display:none"><div class="myst-exercise-header"><div class="myst-exercise-title">Solution to <span data-state="closed"><a href="#selftest-ex-1" class="hover-link">Exercise&nbsp;1</a></span></div></div><div class="myst-exercise-body"><p>It holds.</p></div></aside>
