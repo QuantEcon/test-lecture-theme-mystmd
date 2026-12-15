@@ -23,7 +23,7 @@
 source:
   repository: QuantEcon/project-theme-parity
   path: bin/drawn.yml
-  commit: 7f2bc1005722cd86ef2907dcd8d3971611787b03
+  commit: 383ec2c4d39644069298bd51e2a3d86fd2100d07
   side: mystmd
 families:
   - id: code-cell
@@ -288,7 +288,7 @@ families:
     selector: null
     why: invisible
   - id: role-download
-    selector: 'article a[href*="/build/"]'
+    selector: 'article a[href*="/build/"], article a[href*="/_public/"]'
   - id: role-eq
     selector:
       select: "article a.hover-link"
