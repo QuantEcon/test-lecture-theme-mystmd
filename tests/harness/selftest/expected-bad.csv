@@ -33,10 +33,10 @@ code_cells,download-pdf,present,desktop,light,pass,1 (1 visible)
 code_cells,download-pdf,behaviour,desktop,light,fail,activating it did not call window.print()
 code_cells,download-pdf,present,desktop,dark,pass,1 (1 visible)
 code_cells,download-pdf,behaviour,desktop,dark,fail,activating it did not call window.print()
-typography,outline-copy-link,present,wide,light,pass,1 (1 visible)
-typography,outline-copy-link,behaviour,wide,light,fail,(not the section's address)
-typography,outline-copy-link,present,wide,dark,pass,1 (1 visible)
-typography,outline-copy-link,behaviour,wide,dark,fail,(not the section's address)
+typography,outline-copy-link,present,wide,light,pass,2 (2 visible)
+typography,outline-copy-link,behaviour,wide,light,fail,#selftest-ex-2 (not the section's address)
+typography,outline-copy-link,present,wide,dark,pass,2 (2 visible)
+typography,outline-copy-link,behaviour,wide,dark,fail,#selftest-ex-2 (not the section's address)
 code_cells,back-to-top,present,wide,light,none,no locator
 code_cells,back-to-top,behaviour,wide,light,none,no locator
 code_cells,back-to-top,present,wide,dark,none,no locator

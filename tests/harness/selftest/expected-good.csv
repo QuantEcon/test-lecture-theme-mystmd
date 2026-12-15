@@ -34,9 +34,9 @@ code_cells,download-pdf,behaviour,desktop,light,pass,"activating it calls window
 code_cells,download-pdf,present,desktop,dark,pass,1 (1 visible)
 code_cells,download-pdf,behaviour,desktop,dark,pass,"activating it calls window.print()"
 typography,outline-copy-link,present,wide,light,pass,2 (2 visible)
-typography,outline-copy-link,behaviour,wide,light,pass,typography/#lists (the section's address)
+typography,outline-copy-link,behaviour,wide,light,pass,typography/#sums-over-x-i (the section's address)
 typography,outline-copy-link,present,wide,dark,pass,2 (2 visible)
-typography,outline-copy-link,behaviour,wide,dark,pass,typography/#lists (the section's address)
+typography,outline-copy-link,behaviour,wide,dark,pass,typography/#sums-over-x-i (the section's address)
 code_cells,back-to-top,present,wide,light,none,no locator
 code_cells,back-to-top,behaviour,wide,light,none,no locator
 code_cells,back-to-top,present,wide,dark,none,no locator

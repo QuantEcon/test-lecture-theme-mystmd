@@ -40,6 +40,9 @@ article main h1{margin:0;height:40px;font-size:32px;line-height:40px} h2{margin:
 <!-- the drawn counts: two citations, one parenthetical (in the solution below); an exercise and its solution, which the
      solution selector's text filter tells apart by their headers -->
 <p>As <span class="cite-group narrative"><cite data-state="closed"><span class="hover-link">Keynes (1940)</span></cite></span> argued.</p>
+<!-- the error markers: myst-theme's InlineError for a cross-reference not found, in v3.2.1's form and in rc.1's, which is
+     no maths error: its title is not in KaTeX's words, so the inline maths marker must not read it -->
+<p>See <span class="text-yellow-600" title="Cross Reference Not Found">a-missing-label</span> and <span class="text-myst-warning-text" title="Cross Reference Not Found">another-missing-label</span>.</p>
 <!-- the metrics: a section heading with inline maths, keyed by its text with the maths as the TeX in KaTeX's
      annotation, as the Sphinx corpus's is from MathJax's math list: the same key. The first section heading's id,
      `lists`, is a source label, and its key is its text, a heading before a label -->

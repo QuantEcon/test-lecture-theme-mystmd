@@ -209,26 +209,42 @@ const behaviours = {
   async "outline-copy-link"(c) {
     // theme v4.0.0-rc.1 (Outline.tsx): each "On this page" entry is its link, then a "Copy link to section" button, a
     // sibling; the button copies the page's address without its query, with the entry's fragment. It is transparent
-    // and takes no pointer until its entry is hovered or it has keyboard focus (styles/quantecon.css), so the entry
-    // is hovered first, as a reader's pointer does
+    // and takes no pointer until its entry is hovered or it has keyboard focus (styles/quantecon.css), so each entry
+    // is hovered first, as a reader's pointer does. The first entry's button is pressed, and the last shown entry's
+    // too, so buttons that all copy one section cannot pass: the outline shows only the open branches' entries, so
+    // the last shown is the last of the page's sections or of the branch open where the page is
     const { page } = c;
-    const btn = c.part().first();
-    const entry = btn.locator("xpath=preceding-sibling::a[1]");
-    if (!(await entry.count())) throw new SiteFault("the copy button follows no link of its outline entry");
-    const want = await entry.evaluate((a) => a.href);
-    if (!(await entry.isVisible())) throw new SiteFault("the outline entry that holds the copy button is not shown");
-    await entry.scrollIntoViewIfNeeded();
-    await entry.hover();
-    await sleep(400);
-    const copied = await B.copyWith(page, () => press(btn, "the copy button"));
-    if (!copied.primed) return B.unprimed(copied);
-    const { text: clip, untouched } = copied;
+    const btns = c.part();
+    const shown = await btns.evaluateAll((bs) => bs.map((b, i) => {
+      const a = b.previousElementSibling;
+      const r = a?.getBoundingClientRect();
+      return a?.matches("a[href]") && r.width > 0 && r.height > 0 && (a.checkVisibility ? a.checkVisibility({ visibilityProperty: true }) : true) ? i : -1;
+    }).filter((i) => i >= 0));
+    const picks = [["first", 0]];
+    if (shown.length > 1 && shown[shown.length - 1] > 0) picks.push(["last shown", shown[shown.length - 1]]);
     // a static host serves a page at its address with a trailing slash, so the same section's address can be written
     // with or without one before its fragment
     const same = (u) => String(u ?? "").replace(/\/(?=#)/, "");
-    const ok = !untouched && same(clip) === same(want);
-    const held = untouched ? "still holds the harness's marker, so the button copied nothing" : `holds "${oneLine(clip, 160)}"`;
-    const detail = `pressed the first entry's button, its entry hovered: the clipboard ${held}; the entry's section is ${want}${untouched ? "" : ok ? " (the section's address)" : " (not the section's address)"}`;
+    const words = [];
+    let ok = true;
+    for (const [which, i] of picks) {
+      const btn = btns.nth(i);
+      const entry = btn.locator("xpath=preceding-sibling::a[1]");
+      if (!(await entry.count())) throw new SiteFault(`the ${which} copy button follows no link of its outline entry`);
+      const want = await entry.evaluate((a) => a.href);
+      if (!(await entry.isVisible())) throw new SiteFault(`the ${which} outline entry, which holds a copy button, is not shown`);
+      await entry.scrollIntoViewIfNeeded();
+      await entry.hover();
+      await sleep(400);
+      const copied = await B.copyWith(page, () => press(btn, `the ${which} entry's copy button`));
+      if (!copied.primed) return B.unprimed(copied);
+      const { text: clip, untouched } = copied;
+      const right = !untouched && same(clip) === same(want);
+      ok &&= right;
+      const held = untouched ? "still holds the harness's marker, so it copied nothing" : `holds "${oneLine(clip, 160)}"`;
+      words.push(`the ${which} entry's button: the clipboard ${held}; its section is ${want}${untouched ? "" : right ? " (the section's address)" : " (not the section's address)"}`);
+    }
+    const detail = `pressed ${picks.length} of ${shown.length} shown entries' buttons, each entry hovered first: ${words.join("; ")}`;
     return ok ? pass(detail) : fail(detail);
   },
 
