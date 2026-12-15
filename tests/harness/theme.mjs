@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import YAML from "yaml";
-import { press, settleBase, stableDom, oneLine, said, sleep } from "./lib/util.mjs";
+import { SiteFault, press, settleBase, stableDom, oneLine, said, sleep } from "./lib/util.mjs";
 import { MARKER_NAMES, errorMarkers } from "./lib/markers.mjs";
 import { parseCsv } from "./lib/csv.mjs";
 import * as B from "./lib/behave.mjs";
@@ -101,8 +101,8 @@ async function menuLinks(c, trigger, items = '[role="menu"] a[href]', what = "th
   return { open: open > 0, links };
 }
 
-// The Downloads menu's items. Theme v3.2.1 draws each download as a Radix menu item (div[role="menuitem"]) with no
-// link: selecting it fetches the file and saves it through a hidden a[download] it makes for the moment. So an item
+// The Downloads menu's items. Theme v3.2.1, and v4.0.0-rc.1 alike, draws each download as a Radix menu item
+// (div[role="menuitem"]) with no link: selecting it fetches the file and saves it through a hidden a[download] it makes for the moment. So an item
 // with no link is selected, the menu opened again for each since selecting one closes it, and what it did is read:
 // the request the selection made (the file's URL) and the download it started (the file's name). The status is that
 // URL's, fetched as a link is (redirects followed, and retried when no answer comes).
@@ -196,14 +196,56 @@ const behaviours = {
   },
 
   async "download-pdf"(c) {
-    // the PDF is a menu item, drawn only while the Downloads menu is open: select it, and fetch the file it downloads
-    const m = await menuItems(c, c.part("control").first(), c.selector("pdf"), "the downloads control");
-    if (!m.open) return fail("the downloads control opened no menu");
-    if (!m.links.length) return fail("the downloads menu offers no PDF");
+    // from theme v4.0.0-rc.1 the toolbar's "Download PDF" prints the page (PrintButton.tsx: `window.print()`), as the
+    // Sphinx site's control does; headless Chromium has no print dialog: count the calls to window.print() the
+    // control makes, as the Sphinx corpus's behaviour does
+    await c.page.evaluate(() => { window.__harnessPrints = 0; window.print = () => { window.__harnessPrints++; }; });
+    await press(c.part(), "the Download PDF control");
+    await sleep(400);
+    const n = await c.page.evaluate(() => window.__harnessPrints);
+    return n ? pass("activating it calls window.print(), which opens the print dialog (counted here: headless Chromium has no dialog)") : fail("activating it did not call window.print()");
+  },
+
+  async "outline-copy-link"(c) {
+    // theme v4.0.0-rc.1 (Outline.tsx): each "On this page" entry is its link, then a "Copy link to section" button, a
+    // sibling; the button copies the page's address without its query, with the entry's fragment. It is transparent
+    // and takes no pointer until its entry is hovered or it has keyboard focus (styles/quantecon.css), so each entry
+    // is hovered first, as a reader's pointer does. The first entry's button is pressed, and the last shown entry's
+    // too, so buttons that all copy one section cannot pass: the outline shows only the open branches' entries, so
+    // the last shown is the last of the page's sections or of the branch open where the page is
+    const { page } = c;
+    const btns = c.part();
+    const shown = await btns.evaluateAll((bs) => bs.map((b, i) => {
+      const a = b.previousElementSibling;
+      const r = a?.getBoundingClientRect();
+      return a?.matches("a[href]") && r.width > 0 && r.height > 0 && (a.checkVisibility ? a.checkVisibility({ visibilityProperty: true }) : true) ? i : -1;
+    }).filter((i) => i >= 0));
+    const picks = [["first", 0]];
+    if (shown.length > 1 && shown[shown.length - 1] > 0) picks.push(["last shown", shown[shown.length - 1]]);
+    // a static host serves a page at its address with a trailing slash, so the same section's address can be written
+    // with or without one before its fragment
+    const same = (u) => String(u ?? "").replace(/\/(?=#)/, "");
     const words = [];
-    for (const it of m.links) words.push(await itemWords(c, it));
-    const pdf = m.links.every((it) => /\.pdf$/i.test(it.selected?.file ?? (it.url ? new URL(it.url).pathname : "")));
-    return B.verdictOf(`the downloads menu offers ${words.join(", and ")}${pdf ? "" : "; not every one downloads a .pdf"}`, m.links.map((it) => it.result), { named: pdf });
+    let ok = true;
+    for (const [which, i] of picks) {
+      const btn = btns.nth(i);
+      const entry = btn.locator("xpath=preceding-sibling::a[1]");
+      if (!(await entry.count())) throw new SiteFault(`the ${which} copy button follows no link of its outline entry`);
+      const want = await entry.evaluate((a) => a.href);
+      if (!(await entry.isVisible())) throw new SiteFault(`the ${which} outline entry, which holds a copy button, is not shown`);
+      await entry.scrollIntoViewIfNeeded();
+      await entry.hover();
+      await sleep(400);
+      const copied = await B.copyWith(page, () => press(btn, `the ${which} entry's copy button`));
+      if (!copied.primed) return B.unprimed(copied);
+      const { text: clip, untouched } = copied;
+      const right = !untouched && same(clip) === same(want);
+      ok &&= right;
+      const held = untouched ? "still holds the harness's marker, so it copied nothing" : `holds "${oneLine(clip, 160)}"`;
+      words.push(`the ${which} entry's button: the clipboard ${held}; its section is ${want}${untouched ? "" : right ? " (the section's address)" : " (not the section's address)"}`);
+    }
+    const detail = `pressed ${picks.length} of ${shown.length} shown entries' buttons, each entry hovered first: ${words.join("; ")}`;
+    return ok ? pass(detail) : fail(detail);
   },
 
   async search(c) {
@@ -231,7 +273,8 @@ const behaviours = {
         return x?.getAttribute("aria-label") || li.querySelector("img[alt]")?.getAttribute("alt") || li.textContent.trim();
       }).filter(Boolean);
     });
-    const m = await menuLinks(c, c.part("menu").first(), '[role="menu"] li', "the More actions menu");
+    // from theme v4.0.0-rc.1 every entry of the menu is a Radix menu item, in no list item (MobileActionsMenu.tsx)
+    const m = await menuLinks(c, c.part("menu").first(), '[role="menu"] [role="menuitem"]', "the More actions menu");
     const inMenu = m.links.map((l) => l.label).filter(Boolean);
     await press(c.part("contents"), "the contents control");
     await sleep(900);
@@ -404,25 +447,42 @@ const behaviours = {
 };
 behaviours["notebook-header"].withoutLocator = true;
 
-// A notice on the run listing the rows of the families below, so CI's reading of them is on the check run's
-// annotations, readable without the artefact (as run.mjs's notice gives the drawn counts). It is written as run.mjs
-// exits, from the rendered.csv it wrote, only in GitHub Actions and only for run.mjs itself (the self-test's runs are
-// not the job's), and nothing in it can change the exit status. The families: those this site's last locator change
-// touched (QuantEcon/project-theme-parity#74).
-const NOTICE_FAMILIES = ["download-notebook", "download-pdf", "notebook-header"];
+// Notices on the run listing the rows of the families below, and the page-wide rows that did not pass, so CI's
+// reading of them is on the check run's annotations, readable without the artefact (as run.mjs's notices give the
+// drawn counts). They are written as run.mjs exits, from the rendered.csv it wrote, only in GitHub Actions and only
+// for run.mjs itself (the self-test's runs are not the job's), and nothing in them can change the exit status. Each
+// notice holds at most 3,900 characters, so the rows are split across up to three notices for the families and two
+// for the page-wide rows, five in all beside run.mjs's four, inside GitHub's ten a step. The families: those the
+// lecture theme's v4.0.0-rc.1 touched (QuantEcon/project-theme-parity#86).
+const NOTICE_FAMILIES = ["download-pdf", "outline-copy-link", "previous-next", "font-size", "contents-drawer", "mobile-navigation",
+  "download-notebook", "licence-footer", "favicon"];
 const HERE = dirname(fileURLToPath(import.meta.url));
 if (process.env.GITHUB_ACTIONS === "true" && resolve(process.argv[1] ?? "") === join(HERE, "run.mjs")) {
   process.once("exit", () => {
     try {
       const at = process.argv.indexOf("--out");
       const out = at > 0 ? resolve(process.argv[at + 1]) : join(HERE, "..", "..", "_harness");
-      const rows = parseCsv(readFileSync(join(out, "rendered.csv"), "utf8")).filter((r) => NOTICE_FAMILIES.includes(r.family));
-      if (!rows.length) return;
-      const text = rows.map((r) => `${r.family} ${r.check} ${r.viewport} ${r.scheme}: ${r.result}: ${r.detail}`).join("\n").slice(0, 4000);
+      const all = parseCsv(readFileSync(join(out, "rendered.csv"), "utf8"));
       const escape = (x) => x.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
-      // a property's value also escapes `,` and `:`, which would end it
-      const title = escape(`Rows of ${NOTICE_FAMILIES.join(", ")}`).replace(/,/g, "%2C").replace(/:/g, "%3A");
-      writeSync(1, `::notice title=${title}::${escape(text)}\n`);
+      const line = (r) => `${r.page} ${r.family} ${r.check} ${r.viewport} ${r.scheme}: ${r.result}: ${oneLine(r.detail, 300)}`;
+      const groups = [
+        [`Rows of ${NOTICE_FAMILIES.join(", ")}`, all.filter((r) => NOTICE_FAMILIES.includes(r.family)), 3],
+        ["Page-wide rows that did not pass", all.filter((r) => r.family === "page" && r.result !== "pass"), 2],
+      ];
+      for (const [name, rows, most] of groups) {
+        const chunks = [];
+        let text = "";
+        for (const l of rows.map(line)) {
+          if (text && text.length + 1 + l.length > 3900) { chunks.push(text); text = ""; }
+          text += (text ? "\n" : "") + l;
+        }
+        if (text) chunks.push(text);
+        chunks.slice(0, most).forEach((t, i) => {
+          // a property's value also escapes `,` and `:`, which would end it
+          const title = escape(`${name}${chunks.length > 1 ? ` (${i + 1} of ${chunks.length})` : ""}`).replace(/,/g, "%2C").replace(/:/g, "%3A");
+          writeSync(1, `::notice title=${title}::${escape(t)}\n`);
+        });
+      }
     } catch {}
   });
 }

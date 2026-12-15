@@ -8,8 +8,10 @@ export const MARKERS = [
   ["mjx-merror", "MathJax error (mjx-merror)"],
   [".katex-error", "KaTeX error (.katex-error)"],
   // mystmd renders a KaTeX parse error as red text in a <pre> titled with the message, without `.katex-error`
-  // (the design notes on QuantEcon/project-theme-parity#15; the maths page, 2026-11-22)
-  ["pre[title] > span.text-red-500", "maths error text (mystmd's red KaTeX message)"],
+  // (the design notes on QuantEcon/project-theme-parity#15; the maths page, 2026-11-22): a span.text-red-500 up to the
+  // lecture theme's v3.2.1, and from v4.0.0-rc.1, on @myst-theme 2.x, a span.text-myst-error (the maths page of a build
+  // with rc.1, 2026-12-15). Both forms are read, so a build of either release is checked
+  ["pre[title] > span.text-red-500, pre[title] > span.text-myst-error", "maths error text (mystmd's red KaTeX message)"],
   [".system-message", "docutils system message (.system-message)"],
   [".problematic", "docutils problematic (.problematic)"],
 ];
@@ -21,7 +23,9 @@ export const MARKERS = [
 //   - an inline maths error, on mystmd: KaTeX runs at build, an undefined macro is a parse error ("Undefined control
 //     sequence"), and myst-theme shows inline maths that failed as its InlineError, a yellow span titled with KaTeX's
 //     message (display maths fails as the red <pre> above). The same span marks a cross-reference or citation not
-//     found, so only a title in KaTeX's words (" at position N: ", " at end of input: ") counts here;
+//     found, so only a title in KaTeX's words (" at position N: ", " at end of input: ") counts here. The span is
+//     span.text-yellow-600 up to the lecture theme's v3.2.1 and span.text-myst-warning-text from v4.0.0-rc.1
+//     (@myst-theme 2.x); both are read;
 //   - maths that never rendered: TeX left in the page's text with its delimiters, \(…\), \[…\], $$…$$ or an
 //     environment. MathJax removes the delimiters Sphinx writes round each expression when it typesets it, so on
 //     Sphinx every one left is an expression that never rendered (all of them when MathJax's CDN fails); mystmd
@@ -62,7 +66,7 @@ export async function errorMarkers(page) {
     if (macros.length) out.push({ name: maths[0], n: macros.length, texts: macros.slice(0, 6).map(short) });
 
     // mystmd's inline maths errors
-    const inline = [...document.querySelectorAll("span.text-yellow-600[title]")].map((e) => e.getAttribute("title")).filter((t) => / at (?:position \d+|end of input): /.test(t));
+    const inline = [...document.querySelectorAll("span.text-yellow-600[title], span.text-myst-warning-text[title]")].map((e) => e.getAttribute("title")).filter((t) => / at (?:position \d+|end of input): /.test(t));
     if (inline.length) out.push({ name: maths[1], n: inline.length, texts: inline.slice(0, 3).map(short) });
 
     // TeX left with its delimiters in the page's text

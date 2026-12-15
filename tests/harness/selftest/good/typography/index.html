@@ -13,7 +13,11 @@ article main h1{margin:0;height:40px;font-size:32px;line-height:40px} h2{margin:
 .select-none{color:#888888} h2 a[aria-label]{color:#999999} h2 code{font:20px monospace} article main p.lede{background:#fafafa}
 .katex .katex-mathml{position:absolute;clip:rect(1px,1px,1px,1px);padding:0;border:0;height:1px;width:1px;overflow:hidden}
 #selftest-sol-1{height:120px;background:rgba(0,0,255,.2)} #selftest-sol-1 .myst-exercise-title{font-size:14px;font-weight:700;color:#555555}
-#selftest-sol-1 .myst-exercise-body p{margin:0;font-size:15px;line-height:24px;color:#333333} .cite-group.parenthetical{display:inline-block;width:200px;height:24px}</style></head>
+#selftest-sol-1 .myst-exercise-body p{margin:0;font-size:15px;line-height:24px;color:#333333} .cite-group.parenthetical{display:inline-block;width:200px;height:24px}
+/* the outline's copy buttons, as theme v4.0.0-rc.1 styles them: over the end of their entry, transparent and taking
+   no pointer until the entry is hovered or the button has focus */ .qe-outline__list{list-style:none;margin:0;padding:0;max-width:300px} .qe-outline__list li{display:grid}
+.qe-outline__list li > a,.qe-outline__copy{grid-area:1/1} .qe-outline__copy{justify-self:end;width:40px;opacity:0;pointer-events:none}
+.qe-outline__list a:hover + .qe-outline__copy,.qe-outline__copy:hover,.qe-outline__copy:focus-visible{opacity:1;pointer-events:auto}</style></head>
 <body>
 <div><ul><li><button type="button" class="qe-toc-toggle" aria-label="Table of contents">toc</button></li>
 <li><button aria-label="Change contrast">contrast</button></li></ul></div>
@@ -36,6 +40,9 @@ article main h1{margin:0;height:40px;font-size:32px;line-height:40px} h2{margin:
 <!-- the drawn counts: two citations, one parenthetical (in the solution below); an exercise and its solution, which the
      solution selector's text filter tells apart by their headers -->
 <p>As <span class="cite-group narrative"><cite data-state="closed"><span class="hover-link">Keynes (1940)</span></cite></span> argued.</p>
+<!-- the error markers: myst-theme's InlineError for a cross-reference not found, in v3.2.1's form and in rc.1's, which is
+     no maths error: its title is not in KaTeX's words, so the inline maths marker must not read it -->
+<p>See <span class="text-yellow-600" title="Cross Reference Not Found">a-missing-label</span> and <span class="text-myst-warning-text" title="Cross Reference Not Found">another-missing-label</span>.</p>
 <!-- the metrics: a section heading with inline maths, keyed by its text with the maths as the TeX in KaTeX's
      annotation, as the Sphinx corpus's is from MathJax's math list: the same key. The first section heading's id,
      `lists`, is a source label, and its key is its text, a heading before a label -->
@@ -49,6 +56,19 @@ article main h1{margin:0;height:40px;font-size:32px;line-height:40px} h2{margin:
 <!-- the metrics: a labelled table, whose label myst-theme puts on the figure round it, not on the table, so the
      table pairs by n here -->
 <figure id="selftest-tbl-1" class="fig-table"><table style="width:300px;height:40px;border-collapse:collapse"><tbody><tr><td>a table with a label of its own</td></tr></tbody></table></figure></main></article>
+<!-- the outline as theme v4.0.0-rc.1 draws it, outside the content root: each entry's link, then its "Copy link to
+     section" button, which copies the page's address without its query, with the entry's fragment -->
+<nav aria-label="On this page" class="qe-outline"><ul class="qe-outline__list">
+<li><a href="#lists">2.1. Lists</a><button type="button" class="qe-outline__copy" aria-label="Copy link to section" title="Copy link to section">copy</button></li>
+<li><a href="#sums-over-x-i">2.2. Sums over x_i</a><button type="button" class="qe-outline__copy" aria-label="Copy link to section" title="Copy link to section">copy</button></li>
+</ul></nav>
+<script>/* working copy buttons: the page's address, its query dropped, with the entry's fragment */
+for (const b of document.querySelectorAll(".qe-outline__copy")) b.addEventListener("click", () => {
+  const u = new URL(location.href);
+  u.search = "";
+  u.hash = b.previousElementSibling.getAttribute("href").slice(1);
+  navigator.clipboard.writeText(u.href);
+});</script>
 <script>/* a working toggle: switches the page and keeps the choice */
 document.querySelector('button[aria-label="Change contrast"]').addEventListener("click", function () {
   const dark = !document.documentElement.classList.contains("dark");

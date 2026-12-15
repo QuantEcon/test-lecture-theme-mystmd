@@ -6,7 +6,10 @@ const pref = window.matchMedia("(prefers-color-scheme: light)").matches ? "light
 document.documentElement.classList.add(saved ?? pref);</script>
 <style>body{margin:0;font:16px sans-serif} html.dark body{background:#1c1917;color:#ddd} article main{max-width:800px;margin:0 auto}
 article main p{font-size:18px} .qe-collapse--input .qe-collapse__body{max-height:6em;overflow:hidden}
-.qe-collapse--input[data-expanded="true"] .qe-collapse__body{max-height:none} pre{margin:0}</style></head>
+.qe-collapse--input[data-expanded="true"] .qe-collapse__body{max-height:none} pre{margin:0}
+/* the outline's copy button, styled as on the good site */ .qe-outline__list{list-style:none;margin:0;padding:0;max-width:300px} .qe-outline__list li{display:grid}
+.qe-outline__list li > a,.qe-outline__copy{grid-area:1/1} .qe-outline__copy{justify-self:end;width:40px;opacity:0;pointer-events:none}
+.qe-outline__list a:hover + .qe-outline__copy,.qe-outline__copy:hover,.qe-outline__copy:focus-visible{opacity:1;pointer-events:auto}</style></head>
 <body>
 <div><ul><li><button type="button" class="qe-toc-toggle" aria-label="Table of contents">toc</button></li>
 <li><button aria-label="Change contrast">contrast</button></li></ul></div>
@@ -15,10 +18,28 @@ article main p{font-size:18px} .qe-collapse--input .qe-collapse__body{max-height
 <!-- an undefined macro in inline maths, $\foo$: KaTeX's parse error at build, shown as myst-theme's InlineError -->
 <p>An undefined macro: <span class="text-yellow-600" title="Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true" data-slot="icon" width="1rem" height="1rem" class="inline mr-1"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 3.75h.008v.008H12v-.008Z"></path></svg>\foo</span> in a sentence.</p>
 <pre title="Unexpected character: '\' at position 74"><span class="text-red-500">Unexpected character: '\' at position 74</span></pre>
+<!-- the same two errors as theme v4.0.0-rc.1 draws them (@myst-theme 2.x): the display error's text in a span.text-myst-error,
+     the inline one's InlineError a span.text-myst-warning-text; the markers read both forms. The display message is no
+     longer than the first, so the page still fits a phone's 390px -->
+<p>Another undefined macro: <span class="text-myst-warning-text" title="Undefined control sequence: \baz at position 1: \baz">\baz</span> in a sentence.</p>
+<pre title="Expected group at end of input: x^"><span class="text-myst-error">Expected group at end of input: x^</span></pre>
 <!-- the drawn counts: a solution drawn and hidden by a style, drawn 1 and shown 0 -->
 <aside id="selftest-ex-1" class="myst-exercise"><div class="myst-exercise-header"><div class="myst-exercise-title"><a href="#selftest-ex-1" title="Link to this Exercise">Exercise<!-- --> <!-- -->1</a></div></div><div class="myst-exercise-body"><p>Show that it holds.</p></div></aside>
 <aside class="myst-exercise" style="display:none"><div class="myst-exercise-header"><div class="myst-exercise-title">Solution to <span data-state="closed"><a href="#selftest-ex-1" class="hover-link">Exercise&nbsp;1</a></span></div></div><div class="myst-exercise-body"><p>It holds.</p></div></aside>
 </main></article>
+<!-- the outline as theme v4.0.0-rc.1 draws it, with two entries whose copy buttons both copy the first entry's section:
+     right for the first, wrong for the second, so only a press of a later entry finds it -->
+<nav aria-label="On this page" class="qe-outline"><ul class="qe-outline__list">
+<li><a href="#selftest-ex-1">Exercise 1</a><button type="button" class="qe-outline__copy" aria-label="Copy link to section" title="Copy link to section">copy</button></li>
+<li><a href="#selftest-ex-2">Exercise 2</a><button type="button" class="qe-outline__copy" aria-label="Copy link to section" title="Copy link to section">copy</button></li>
+</ul></nav>
+<script>/* copy buttons that all copy the first entry's section */
+for (const b of document.querySelectorAll(".qe-outline__copy")) b.addEventListener("click", () => {
+  const u = new URL(location.href);
+  u.search = "";
+  u.hash = "selftest-ex-1";
+  navigator.clipboard.writeText(u.href);
+});</script>
 <script>/* a broken toggle: the click does nothing */
 document.querySelector('button[aria-label="Change contrast"]').addEventListener("click", function () {});</script>
 </body></html>

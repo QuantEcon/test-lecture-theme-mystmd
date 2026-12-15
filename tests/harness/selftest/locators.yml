@@ -1,7 +1,8 @@
-# The self-test's locator table: the format of ../locators.yml, with twelve of its entries, each with this site's real
-# locator (so the real behaviour in ../theme.mjs runs on the fixtures) except `font-size`, given a locator its behaviour
-# cannot use. Two are null on this site, so the self-test sees features with no counterpart: `outline-copy-link`, and
-# `notebook-header`, whose behaviour runs without one. The fixtures in good/ and bad/ are pages in this theme's markup.
+# The self-test's locator table: the format of ../locators.yml, with thirteen of its entries, each with this site's real
+# locator (so the real behaviour in ../theme.mjs runs on the fixtures) except two: `font-size`, given a locator its
+# behaviour cannot use, and `back-to-top`, given none, so the self-test sees a feature with no counterpart whose
+# behaviour needs a locator. `notebook-header` is null on this site too, and its behaviour runs without one. The
+# fixtures in good/ and bad/ are pages in this theme's markup.
 source:
   repository: QuantEcon/project-theme-parity
   path: bin/site-features.yml
@@ -65,16 +66,21 @@ features:
     name: "A PDF of the page"
     page: code_cells
     viewport: desktop
-    locator:
-      control: 'button[aria-label="Downloads"]'
-      pdf: '[role="menu"] [role="menuitem"]:has-text("PDF")'
-    behaviour: "activate the control; Sphinx's opens a print dialog, mystmd's menu lists the PDF and its file answers 200"
+    locator: 'button[aria-label="Download PDF"]'
+    behaviour: "activate the control; a print dialog opens"
   - id: outline-copy-link
     name: "Copy a section's link from the outline"
     page: typography
     viewport: wide
-    locator: null
+    locator: 'nav.qe-outline button[aria-label="Copy link to section"]'
     behaviour: "activate it; the clipboard holds the page URL with the section's fragment"
+  - id: back-to-top
+    name: "Back to top"
+    page: code_cells
+    viewport: wide
+    # null here, where the real table has a locator: a feature with no counterpart, whose behaviour needs one
+    locator: null
+    behaviour: "scroll down, follow it; the page's `#top` is in view"
   - id: long-input
     name: "Collapsed long inputs (`collapse-N`)"
     page: long_cells

@@ -22,7 +22,7 @@
 source:
   repository: QuantEcon/project-theme-parity
   path: bin/site-features.yml
-  commit: 15afadb44dee2bc4d7d848ffe0531575d4e6228c
+  commit: c3e5639e8fdb1676426fac81d0a3538e649daf95
   side: mystmd
 features:
   - id: launch
@@ -43,10 +43,8 @@ features:
     name: "A PDF of the page"
     page: code_cells
     viewport: desktop
-    locator:
-      control: 'button[aria-label="Downloads"]'
-      pdf: '[role="menu"] [role="menuitem"]:has-text("PDF")'
-    behaviour: "activate the control; Sphinx's opens a print dialog, mystmd's menu lists the PDF and its file answers 200"
+    locator: 'button[aria-label="Download PDF"]'
+    behaviour: "activate the control; a print dialog opens"
   - id: fullscreen
     name: "Full-screen control"
     page: typography
@@ -115,7 +113,7 @@ features:
     name: "Copy a section's link from the outline"
     page: typography
     viewport: wide
-    locator: null
+    locator: 'nav.qe-outline button[aria-label="Copy link to section"]'
     behaviour: "activate it; the clipboard holds the page URL with the section's fragment"
   - id: back-navigation
     name: "Back after an in-page anchor"

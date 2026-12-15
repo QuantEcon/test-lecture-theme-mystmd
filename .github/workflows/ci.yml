@@ -233,7 +233,9 @@ jobs:
             exit 1
           fi
           pages=$(find . -name index.html | wc -l)
-          missing=$(find . -name index.html -exec grep -L '"git_metadata"' {} + || true)
+          # the page's data names the plugin's key: as JSON up to theme v3.2.1, inside
+          # an escaped string (React Router's stream) from v4.0.0-rc.1
+          missing=$(find . -name index.html -exec grep -LE '\\?"git_metadata\\?"' {} + || true)
           if [ -n "$missing" ]; then
             echo "::error::$(echo "$missing" | wc -l) of $pages pages have no git history (is git refusing the work tree?)"
             echo "$missing"
@@ -242,11 +244,13 @@ jobs:
           echo "executed with Python $py; git history on all $pages pages"
 
       # The downloads in the site that is uploaded: the files themselves (the
-      # build copies an export under build/, with a hashed name), the project's
-      # `downloads` as config.json lists them, and the pages' links to each
-      # declared PDF, which must be $BASE_URL/build/<file> on every page (a
-      # link without the base would 404 on Pages). Raised as annotations, so a
-      # run's check-runs record what the site holds.
+      # build copies an export, with a hashed name, under _public/ from theme
+      # v4.0.0-rc.1, under build/ before it), the project's `downloads` as the
+      # site's config.json lists them (in the site from v3.2.1's build, beside
+      # it in _build/site/ from rc.1's), and the pages' links to each declared
+      # PDF, which must be $BASE_URL/<that folder>/<file> on every page (a link
+      # without the base would 404 on Pages). Raised as annotations, so a run's
+      # check-runs record what the site holds.
       - name: Check the downloads reached the site
         working-directory: lectures/_build/html
         env:
@@ -258,22 +262,25 @@ jobs:
           nbs=$(find . -name '*.ipynb' -printf '%P\n' | sort)
           note notice "${pdfs:-none}" "PDF files in the site"
           note notice "$(grep -c . <<< "$nbs" || true) files${nbs:+$'\n'}${nbs}" "Notebook files in the site"
-          downloads=$(python - <<'PY'
-          import json
-          for proj in json.load(open("config.json")).get("projects", []):
+          # the folder the theme puts a page's own files in, and the site's config
+          files=build; [ -d _public ] && files=_public
+          config=config.json; [ -f "$config" ] || config=../site/config.json
+          downloads=$(CONFIG="$config" python - <<'PY'
+          import json, os
+          for proj in json.load(open(os.environ["CONFIG"])).get("projects", []):
               for d in proj.get("downloads") or []:
                   print("\t".join(str(d.get(k)) for k in ("title", "url", "filename", "format")))
           PY
           )
-          note notice "$(awk -F'\t' '{print $1 ": " $2 " (filename " $3 ", format " $4 ")"}' <<< "$downloads")" "Project downloads in config.json"
-          # Each PDF download config.json declares: its file under build/, and a
+          note notice "$(awk -F'\t' '{print $1 ": " $2 " (filename " $3 ", format " $4 ")"}' <<< "$downloads")" "Project downloads in $config"
+          # Each PDF download config.json declares: its file under $files/, and a
           # link to it on every page, at the base the site is served under.
           declared=$(awk -F'\t' '$2 ~ /[.]pdf$/ {n = split($2, a, "/"); print a[n]}' <<< "$downloads")
           [ -n "$declared" ] || { note error "config.json declares no PDF download" "Downloads"; exit 1; }
           bad=0
           for name in $declared; do
-            want="$BASE_URL/build/$name"
-            [ -f "build/$name" ] || { note error "the declared download $name is not at build/$name" "Downloads"; bad=1; continue; }
+            want="$BASE_URL/$files/$name"
+            [ -f "$files/$name" ] || { note error "the declared download $name is not at $files/$name" "Downloads"; bad=1; continue; }
             n=$( (grep -rlF --include=index.html "$name" . || true) | wc -l)
             urls=$( (grep -rhoE --include=index.html "[^\"'( \\\\]*/${name//./[.]}" . || true) | sort -u)
             found=""
@@ -281,9 +288,9 @@ jobs:
               if [ "$u" = "$want" ]; then found+="$u (ok); "; else found+="$u (not $want); "; bad=1; fi
             done
             [ "$n" = "$pages" ] || bad=1
-            note notice "build/$name linked from $n of $pages pages: ${found:-no link}" "PDF links"
+            note notice "$files/$name linked from $n of $pages pages: ${found:-no link}" "PDF links"
           done
-          [ "$bad" = 0 ] || { note error "a declared PDF download is missing, not linked from every page, or linked off $BASE_URL/build/" "Downloads"; exit 1; }
+          [ "$bad" = 0 ] || { note error "a declared PDF download is missing, not linked from every page, or linked off $BASE_URL/$files/" "Downloads"; exit 1; }
 
       # The built site, for the rendered checks and the deploy, which are jobs of
       # their own so that the checks' rows can join the site before it is published.
