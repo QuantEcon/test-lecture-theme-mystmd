@@ -63,22 +63,22 @@ intro,page,overflow,phone,light,fail,> clientWidth
 intro,page,error-marker,phone,dark,error,"the dark scheme did not take effect: html class ""light"""
 intro,page,console,phone,dark,error,"the dark scheme did not take effect: html class ""light"""
 intro,page,overflow,phone,dark,error,"the dark scheme did not take effect: html class ""light"""
-typography,page,error-marker,desktop,light,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,desktop,light,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,desktop,light,pass,no console error
 typography,page,overflow,desktop,light,pass,<= clientWidth
-typography,page,error-marker,desktop,dark,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,desktop,dark,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,desktop,dark,pass,no console error
 typography,page,overflow,desktop,dark,pass,<= clientWidth
-typography,page,error-marker,tablet,light,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,tablet,light,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,tablet,light,pass,no console error
 typography,page,overflow,tablet,light,pass,<= clientWidth
-typography,page,error-marker,tablet,dark,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,tablet,dark,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,tablet,dark,pass,no console error
 typography,page,overflow,tablet,dark,pass,<= clientWidth
-typography,page,error-marker,phone,light,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,phone,light,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,phone,light,pass,no console error
 typography,page,overflow,phone,light,pass,<= clientWidth
-typography,page,error-marker,phone,dark,fail,"1 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74""; 1 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
+typography,page,error-marker,phone,dark,fail,"2 maths error text (mystmd's red KaTeX message): ""Unexpected character: '\' at position 74"", ""Expected group after '^' at end of input: x^""; 2 inline maths error (mystmd's yellow KaTeX message): ""Undefined control sequence: \foo at position 1: \̲f̲o̲o̲"", ""Undefined control sequence: \baz at position 1: \baz""; 1 ""Unknown Directive"": ""only - Unknown Directive"""
 typography,page,console,phone,dark,pass,no console error
 typography,page,overflow,phone,dark,pass,<= clientWidth
 code_cells,page,error-marker,desktop,light,pass,none of: mjx-merror
