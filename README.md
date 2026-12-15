@@ -44,7 +44,7 @@ The first build makes the book PDF that every page's Downloads menu offers (`pro
 
 The code cells execute in the `quantecon` conda environment of the image CI builds in — `ghcr.io/quantecon/quantecon-build`, pinned by digest in `.github/workflows/ci.yml` — the same image the Sphinx corpus uses, so the two corpora run one kernel (theme-parity decision D14). Locally, build inside that image, or create the environment from `containers/quantecon-build/environment.yml` in QuantEcon/actions. Node 24 runs the engine.
 
-`myst start` serves the site with hot reload. The theme is a pinned release zip (`site.template` in `myst.yml`, v3.2.1, which renders `collapse-N` and `collapse-output-N` behind an Expand / Collapse bar); the git-history header needs a full-depth checkout.
+`myst start` serves the site with hot reload. The theme is a pinned release zip (`site.template` in `myst.yml`, v4.0.0-rc.1, the lecture theme's 4.0.0 release candidate, pinned for the parity pass on it; it renders `collapse-N` and `collapse-output-N` behind an Expand / Collapse bar, and needs mystmd 1.11 or later and Node 22.22 or later); the git-history header needs a full-depth checkout.
 
 ## The rendered checks
 
